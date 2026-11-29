@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Install the checkout's launcher for the current user."""
+import fcntl
+import os
+import shutil
+import sys
+from pathlib import Path
+
+
+PATH_SETUP = b'''
+# Make user commands available (codex-work).
+case ":${PATH-}:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) export PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
+esac
+'''
+
+
+def add_path(profile):
+    with profile.open("a+b") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stream.seek(0)
+        if PATH_SETUP not in stream.read():
+            stream.write(PATH_SETUP)
+            stream.flush()
+            print(f"Added the user command directory to {profile}")
+
+
+def install():
+    home = Path.home()
+    source = Path(__file__).resolve().with_name("codex-work")
+    target = home / ".local/bin/codex-work"
+    existing = shutil.which("codex-work")
+    if existing and Path(existing).resolve() != source:
+        raise SystemExit(f"Another codex-work command already exists at {existing}.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        target.symlink_to(source)
+    except FileExistsError:
+        if not target.is_symlink() or target.resolve() != source:
+            raise SystemExit(f"Another file already exists at {target}.")
+    print(f"Installed {target}")
+    if any(Path(p).resolve() == target.parent.resolve() for p in os.get_exec_path()):
+        return
+    shell = Path(os.environ.get("SHELL", "")).name
+    if shell == "bash":
+        profiles = (home / ".bash_profile", home / ".bash_login", home / ".profile")
+        add_path(next((p for p in profiles if p.is_file()), profiles[-1]))
+        add_path(home / ".bashrc")
+    elif shell == "zsh":
+        add_path(Path(os.environ.get("ZDOTDIR") or home) / ".zshrc")
+    else:
+        print(f"Add {target.parent} to your shell's PATH to use codex-work by name.")
+        return
+    print("Open a new terminal to use codex-work by name.")
+
+
+if __name__ == "__main__":
+    try:
+        install()
+    except OSError as exc:
+        sys.exit(f"Install failed: {exc}")

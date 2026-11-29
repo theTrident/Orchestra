@@ -1,0 +1,99 @@
+{
+  "date": "2026-11-28",
+  "execution": "WSL Codex CLI 0.166.0, synthetic data",
+  "run": "telemetry-reuse",
+  "firstAssignment": {
+    "scenario": "telemetry",
+    "operatorPolicy": "hold",
+    "jobs": 6,
+    "baselineFailures": 35,
+    "finalChecks": {
+      "integrity": {
+        "checks": 10,
+        "failures": 0
+      },
+      "oracle": {
+        "checks": 155,
+        "failures": 0
+      },
+      "workflow": {
+        "checks": 11,
+        "failures": 0
+      }
+    }
+  },
+  "secondAssignment": {
+    "scenario": "packing slips",
+    "inputs": [
+      {
+        "cartons": 8,
+        "piecesPerCarton": 6
+      },
+      {
+        "cartons": 5,
+        "piecesPerCarton": 7
+      }
+    ],
+    "handoffs": [
+      {
+        "id": "T7",
+        "worker": "ingest",
+        "inputs": []
+      },
+      {
+        "id": "T8",
+        "worker": "gate",
+        "inputs": []
+      },
+      {
+        "id": "T9",
+        "worker": "qa",
+        "inputs": [
+          "T7",
+          "T8"
+        ]
+      }
+    ],
+    "conclusion": "The combined total is **83 pieces** (48 + 35). The absolute difference is **13 pieces** (48 \u2212 35). QA and its native subagent independently confirmed both figures."
+  },
+  "sessions": [
+    {
+      "role": "lead",
+      "firstAssignmentThread": "lead-01",
+      "secondAssignmentThread": "lead-01"
+    },
+    {
+      "role": "ingest",
+      "firstAssignmentThread": "ingest-01",
+      "secondAssignmentThread": "ingest-01",
+      "newNativeChildThreads": [
+        "ingest-child-01"
+      ],
+      "observedTurns": 2,
+      "observedItemSample": 5
+    },
+    {
+      "role": "gate",
+      "firstAssignmentThread": "gate-01",
+      "secondAssignmentThread": "gate-01",
+      "newNativeChildThreads": [
+        "gate-child-01"
+      ],
+      "observedTurns": 2,
+      "observedItemSample": 5
+    },
+    {
+      "role": "qa",
+      "firstAssignmentThread": "qa-01",
+      "secondAssignmentThread": "qa-01",
+      "newNativeChildThreads": [
+        "qa-child-01"
+      ],
+      "observedTurns": 2,
+      "observedItemSample": 5
+    }
+  ],
+  "childVerification": "New child thread IDs returned by Codex App Server thread/list for each worker after the second assignment, compared with a pre-assignment query.",
+  "historyObservation": "A separate read-only client queried the three worker IDs during the first assignment. Samples contain up to five items per worker.",
+  "identifierFormat": "Run and thread identifiers are publication aliases. Matching aliases identify the same recorded session."
+}

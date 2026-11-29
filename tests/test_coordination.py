@@ -1,0 +1,274 @@
+"""Scheduling contracts for partial deliveries, live changes and persistent teams."""
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from pathlib import Path
+
+from ttwf.coordination import commit_jobs
+from ttwf.demo import action, job, result
+from ttwf.engine import Runner
+from ttwf.protocol import validate_lead
+from ttwf.store import Store, WorkflowError
+from ttwf.watch import worker_view
+
+
+class Model:
+    def __init__(self, jobs, worker, review=None):
+        self.jobs, self.worker, self.review = jobs, worker, review
+        self.threads = {}
+
+    def turn(self, role, thread, ctx, notify):
+        name = ctx.get("worker", "lead")
+        if thread != self.threads.get(name):
+            raise AssertionError("The actor did not resume its own thread")
+        self.threads[name] = "fixture-" + name
+        notify("thread", self.threads[name])
+        if role != "lead":
+            return self.worker(ctx)
+        if "live_review" in ctx:
+            return self.review(ctx)
+        if ctx["tasks"] or len(ctx["goals"]) > 1:
+            return action("finish", ctx["goals"][-1])
+        return action("delegate", "Schedule the order", self.jobs)
+
+
+class Coordination(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store = Store(Path(temp.name)/"records")
+        self.run_id = self.store.create("Review the order", temp.name, "fixture", team_size=2)
+
+    def test_sibling_dependency_can_point_forward_and_preserves_evidence(self):
+        jobs = [job("check", "Verify the total", "@price"), job("price", "Compute the total")]
+        def work(ctx):
+            if ctx["worker"] == "price":
+                return result("Thirty cards", "3 x 10")
+            self.assertEqual([i["result"]["evidence"] for i in ctx["inputs"]], [["3 x 10"]])
+            return result("Verified")
+        s = Runner(self.store, backend=Model(jobs, work)).drive(self.run_id)
+        self.assertEqual(s["tasks"][0]["inputs"], ["T2"])
+        self.assertEqual([e["task"] for e in s["events"] if e["kind"] == "delivered"], ["T2", "T1"])
+
+    def test_live_note_supersedes_inflight_plan_and_fixed_size_can_exceed_default(self):
+        count = 5
+        run_id = self.store.create("Count the pallets", self.store.root.parent, "fixture", team_size=count)
+        planning, release = threading.Event(), threading.Event()
+        working = threading.Barrier(count, timeout=6)
+        jobs = [job(f"counter-{i}", "Count a pallet") for i in range(count)]
+        def worker(ctx):
+            working.wait()
+            return result("Count recorded")
+        class Planning(Model):
+            def turn(model, role, thread, ctx, notify):
+                if role == "lead" and not ctx["tasks"]:
+                    if not ctx["operator_updates"]:
+                        planning.set()
+                        self.assertTrue(release.wait(6))
+                        return action("ask", "Stale question?")
+                    if not ctx.get("plan_feedback"):
+                        return action("delegate", "Undersized roster", jobs[:1])
+                return super().turn(role, thread, ctx, notify)
+        run = Runner(self.store, backend=Planning(jobs, worker))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(run.drive, run_id)
+            try:
+                self.assertTrue(planning.wait(5))
+                run.submit("Include every pallet")
+            finally:
+                release.set()
+            s = future.result(timeout=10)
+        self.assertEqual(len(s["workers"]), count)
+        self.assertEqual(s["questions"], [])
+        self.assertTrue(s["operator_messages"][0]["reviewed"])
+
+    def test_two_workers_exchange_partial_evidence_while_both_have_unfinished_work(self):
+        meet = threading.Barrier(2, timeout=6)
+        jobs = [job("red", "Check red packs"), job("blue", "Check blue packs")]
+        def work(ctx):
+            who = ctx["worker"]
+            other = "blue" if who == "red" else "red"
+            if "peer_request" in ctx:
+                self.assertIsNone(ctx["peer_request"]["own_delivery"])
+                return result(who + " counted", who + " evidence")
+            if ctx["peer_replies"]:
+                answer, = ctx["peer_replies"]
+                self.assertEqual(answer["result"]["evidence"], [other + " evidence"])
+                meet.wait()
+                return result(who + " verified", answer["result"]["summary"])
+            if not ctx["checkpoint"]:
+                return dict(outcome="checkpoint", peer="", summary=who + " inventory", evidence=["partial count"])
+            meet.wait()
+            return dict(outcome="ask_peer", peer=other, summary="What is your count?", evidence=["partial count"])
+        s = Runner(self.store, backend=Model(jobs, work)).drive(self.run_id)
+        self.assertEqual(s["phase"], "done")
+        self.assertEqual(len(s["peer_requests"]), 2)
+        kinds = [e["kind"] for e in s["events"]]
+        self.assertLess(max(i for i,k in enumerate(kinds) if k=="peer_reply"), kinds.index("delivered"))
+        self.assertIn("Reply", worker_view(s, "red"))
+
+    def test_mid_turn_update_rechecks_an_existing_worker_and_runs_queued_tasks_fifo(self):
+        source_started, checking = threading.Event(), threading.Event()
+        release_source, release_check, applied, recheck, progress_read = (threading.Event() for _ in range(5))
+        jobs = [job("check", "Verify offers"), job("source", "Find the quote")]
+        def work(ctx):
+            if ctx["worker"] == "source":
+                source_started.set()
+                self.assertTrue(release_source.wait(6))
+                return result("Quote confirmed", "24 cards")
+            if ctx["constraints"]:
+                self.assertEqual(ctx["inputs"][0]["result"]["evidence"], ["24 cards"])
+                self.assertEqual(ctx["checkpoint"]["summary"], "Provisional count")
+                return result("Verified against source")
+            checking.set()
+            self.assertTrue(release_check.wait(6))
+            return result("Provisional count")
+        def review(ctx):
+            if ctx["operator_updates"] == ["How is the order going?"]:
+                current = next(t for t in ctx["live_review"] if t["worker"] == "check")
+                self.assertEqual(current["checkpoint"], "Provisional count")
+                return action("adjust", "The check is waiting for its source")
+            self.assertIn("Use the supplier quote", ctx["operator_updates"])
+            return action("adjust", "Require the supplier quote", [job("check", "Use the supplier quote", "@source")])
+        def report(e):
+            if e["kind"] == "adjusted": applied.set()
+            if e["kind"] == "recheck": recheck.set()
+            if e["kind"] == "adjusted" and not e.get("affected"): progress_read.set()
+        run = Runner(self.store, report, Model(jobs, work, review))
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(run.drive, self.run_id)
+            try:
+                self.assertTrue(source_started.wait(5) and checking.wait(5))
+                run.submit("Use the supplier quote")
+                run.submit("/next Second order")
+                run.submit("/next Third order")
+                self.assertTrue(applied.wait(5))
+                release_check.set()
+                self.assertTrue(recheck.wait(5))
+                run.submit("How is the order going?")
+                self.assertTrue(progress_read.wait(5))
+                saved = self.store.read(self.run_id)
+                self.assertIsNone(saved["tasks"][0]["result"])
+                self.assertEqual(saved["tasks"][0]["revision"], 1)
+                self.assertEqual(saved["queued_tasks"], ["Second order", "Third order"])
+            finally:
+                release_check.set()
+                release_source.set()
+            s = future.result(timeout=8)
+        self.assertEqual(s["goals"], ["Review the order", "Second order", "Third order"])
+        self.assertEqual(s["queued_tasks"], [])
+        self.assertTrue(s["operator_messages"][0]["reviewed"])
+        self.assertEqual(s["tasks"][0]["result"]["summary"], "Verified against source")
+
+    def test_requesting_a_delivery_reuses_the_record_across_ordering_and_retry(self):
+        for ordering in ("already done", "still running", "retry producer"):
+            with self.subTest(ordering=ordering):
+                rid = self.store.create("Compare fictional receipts", self.store.root.parent, "fixture", team_size=2)
+                requested, published = threading.Event(), threading.Event()
+                calls = []
+                def report(event):
+                    if event["kind"] == "use_delivery":
+                        requested.set()
+                    if event["kind"] == "delivered" and event["actor"] == "source":
+                        published.set()
+                def work(ctx):
+                    self.assertNotIn("peer_request", ctx)
+                    name = ctx["worker"]
+                    calls.append(name)
+                    if name == "source":
+                        if ordering != "already done":
+                            self.assertTrue(requested.wait(5))
+                        if ordering == "retry producer" and calls.count("source") == 1:
+                            raise WorkflowError("Fixture interruption")
+                        return result("Right verified", "right receipt")
+                    if ctx["checkpoint"]:
+                        self.assertEqual(ctx["checkpoint"]["evidence"], ["left receipt"])
+                        self.assertEqual(ctx["inputs"][0]["result"]["evidence"], ["right receipt"])
+                        return result("Both verified", "left receipt", "right receipt")
+                    if ordering == "already done":
+                        self.assertTrue(published.wait(5))
+                    return dict(outcome="use_delivery", peer="source", summary="Need the right receipt", evidence=["left receipt"])
+                model = Model([job("audit", "Combine the evidence"), job("source", "Verify right")], work)
+                if ordering == "retry producer":
+                    with self.assertRaisesRegex(WorkflowError, "Fixture interruption"):
+                        Runner(self.store, report, model).drive(rid)
+                    pending = self.store.read(rid)
+                    self.assertIn("waiting for T2", worker_view(pending, "audit"))
+                    self.assertIn("Need the right receipt", worker_view(pending, checkpoints=True))
+                state = Runner(self.store, report, model).drive(rid, retry=ordering == "retry producer")
+                self.assertEqual(state["tasks"][0]["inputs"], ["T2"])
+                self.assertEqual(state["tasks"][0]["result"]["evidence"], ["left receipt", "right receipt"])
+                self.assertEqual(calls.count("audit"), 2)
+                self.assertEqual(calls.count("source"), 1 + (ordering == "retry producer"))
+                self.assertFalse(state.get("peer_requests"))
+
+    def test_circular_delivery_request_returns_partial_evidence_to_the_lead(self):
+        jobs = [job("audit", "Check left"), job("source", "Check right", "@audit")]
+        def work(ctx):
+            if ctx["worker"] == "audit":
+                return dict(outcome="use_delivery", peer="source", summary="Need right", evidence=["left"])
+            blocked = ctx["inputs"][0]["result"]
+            self.assertEqual((blocked["outcome"], blocked["evidence"]), ("needs_input", ["left"]))
+            self.assertIn("Circular", blocked["summary"])
+            self.assertIn("Need right (requested from source)", blocked["summary"])
+            return result("Right checked")
+        state = Runner(self.store, backend=Model(jobs, work)).drive(self.run_id)
+        self.assertEqual(state["tasks"][0]["inputs"], [])
+        self.assertEqual(state["phase"], "done")
+
+    def test_cycles_and_roster_violations_leave_the_original_plan_intact(self):
+        s = self.store.read(self.run_id)
+        base = deepcopy(s)
+        with self.assertRaisesRegex(WorkflowError, "Solo"):
+            validate_lead(action("delegate", "Plan", [job("a","A")]), {**s, "team_size": 0})
+        for jobs in ([job("a","A","@b"), job("b","B","@a")], [job("a","A")],
+                     [job("a","A"), job("b","B","@missing")]):
+            with self.assertRaises(WorkflowError):
+                validate_lead(action("delegate","Plan",jobs), s)
+        self.assertEqual(s, base)
+        commit_jobs(s, validate_lead(action("delegate","Plan",[job("a","A"),job("b","B","@a")]), s))
+        repeated = action("adjust", "Same work", [job("b", "B", "@a")])
+        self.assertEqual(validate_lead(repeated, s, live=True), {})
+        new_constraint = action("adjust", "Check units", [job("b", "Verify units", "@a")])
+        commit_jobs(s, validate_lead(new_constraint, s, live=True))
+        self.assertEqual(validate_lead(new_constraint, s, live=True), {})
+        self.assertEqual(s["tasks"][1]["revision"], 1)
+        run = Runner(self.store)
+        run.state = s
+        before = deepcopy(s)
+        with self.assertRaisesRegex(WorkflowError, "Circular"):
+            run.submit("/after a b")
+        self.assertEqual(s, before)
+        s["tasks"][0].update(status="done", result=result("Earlier quote"))
+        planned = validate_lead(action("adjust","Review source",[job("a","Check packaging")]), s, live=True)
+        commit_jobs(s, planned)
+        self.assertEqual(s["tasks"][0]["result"]["summary"], "Earlier quote")
+        self.assertEqual(s["tasks"][1]["inputs"], ["T3"])
+        self.assertEqual(s["tasks"][2]["supersedes"], "T1")
+
+    def test_retry_recovers_peer_request_without_repeating_a_completed_delivery(self):
+        attempts = []
+        def work(ctx):
+            if "peer_request" in ctx:
+                attempts.append(ctx["peer_request"]["id"])
+                if len(attempts) == 1:
+                    first.submit("/next Check the next order")
+                    raise WorkflowError("Interrupted peer response")
+                return result("Eight blue cards", "8")
+            if ctx["worker"] == "blue": return result("Counted blue cards", "8")
+            if ctx["peer_replies"]: return result("Checked together")
+            return dict(outcome="ask_peer", peer="blue", summary="How many blue cards?", evidence=["red count"])
+        model = Model([job("blue","Count"),job("red","Verify","@blue")], work)
+        first = Runner(self.store, backend=model)
+        with self.assertRaisesRegex(WorkflowError, "Interrupted peer"):
+            first.drive(self.run_id)
+        before = self.store.read(self.run_id)
+        with self.assertRaisesRegex(WorkflowError, "retry"):
+            Runner(self.store, backend=model).drive(self.run_id)
+        s = Runner(self.store, backend=model).drive(self.run_id, retry=True)
+        self.assertEqual(s["phase"], "done")
+        self.assertEqual(attempts, ["P1", "P1"])
+        self.assertEqual(s["tasks"][0], before["tasks"][0])
+        self.assertEqual(s["goals"], ["Review the order", "Check the next order"])

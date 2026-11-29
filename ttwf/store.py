@@ -1,0 +1,134 @@
+"""Atomic run snapshots and one active driver per run."""
+import fcntl
+import json
+import os
+import re
+import tempfile
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+class WorkflowError(Exception):
+    pass
+
+
+class StaleDraft(WorkflowError):
+    """A draft was started for an assignment that has since finished."""
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def write_json(path, data):
+    fd, temp = tempfile.mkstemp(prefix=".save-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+class Store:
+    def __init__(self, root=None):
+        default = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "tt-workflow"
+        self.root = Path(root or os.environ.get("TT_WORKFLOW_HOME") or default).expanduser().resolve()
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def directory(self, run_id):
+        if not re.fullmatch(r"[a-f0-9]{12}", run_id):
+            raise WorkflowError("Invalid run ID")
+        path = self.root / run_id
+        if not path.is_dir():
+            raise WorkflowError(f"Run {run_id} was not found")
+        return path
+
+    def create(self, goal, workspace, backend, sandbox=None, team_size=None):
+        workspace = Path(workspace).expanduser().resolve()
+        if not workspace.is_dir():
+            raise WorkflowError(f"Workspace does not exist: {workspace}")
+        if not goal.strip():
+            raise WorkflowError("Enter a task for the lead session")
+        if team_size is not None and (type(team_size) is not int or team_size < 0):
+            raise WorkflowError("Choose solo mode or a positive number of workers")
+        run_id = uuid.uuid4().hex[:12]
+        (self.root / run_id).mkdir(mode=0o700)
+        state = dict(id=run_id, backend=backend, workspace=str(workspace), sandbox=sandbox,
+                     created=now(), updated=now(), goals=[goal.strip()], phase="lead",
+                     lead={"thread": None, "status": "ready"}, workers={}, tasks=[],
+                     questions=[], events=[], result=None, error=None)
+        if team_size is not None:
+            state["team_size"] = team_size
+        self.save(state)
+        return run_id
+
+    def save(self, state):
+        state["updated"] = now()
+        write_json(self.directory(state["id"]) / "state.json", state)
+
+    def trace_path(self, run_id, actor):
+        if not re.fullmatch(r"[\w-]{1,48}", actor):
+            raise WorkflowError("Invalid worker name")
+        return self.directory(run_id) / ("activity-" + actor + ".jsonl")
+
+    def trace(self, run_id, actor, item):
+        with self.trace_path(run_id, actor).open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    def read(self, run_id):
+        path = self.directory(run_id) / "state.json"
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+            if (not isinstance(state, dict) or state.get("id") != run_id
+                    or not all(isinstance(state.get(k), str) for k in ("created", "backend", "workspace"))
+                    or state.get("phase") not in ("lead", "workers", "waiting", "done")
+                    or not isinstance(state.get("goals"), list) or not state["goals"]
+                    or not isinstance(state.get("questions"), list)
+                    or not all(isinstance(q, dict) for q in state["questions"])):
+                raise ValueError("Missing or invalid run ID, goals, or state fields")
+        except (OSError, ValueError) as exc:
+            raise WorkflowError(f"Cannot read run {run_id}: {exc}") from exc
+        return state
+
+    def runs(self, on_error=None):
+        records = []
+        for path in self.root.glob("*/state.json"):
+            try:
+                records.append(self.read(path.parent.name))
+            except WorkflowError as exc:
+                if on_error:
+                    on_error(exc)
+        return sorted(records, key=lambda s: (s["created"], s["id"]), reverse=True)
+
+    @contextmanager
+    def lock(self, run_id):
+        with (self.directory(run_id) / "driver.lock").open("a") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise WorkflowError("This run already has an active driver. Use status to see its progress.") from exc
+            # Each active turn's supervisor inherits this fd, so a driver crash cannot release its lock early.
+            yield stream
+
+    def preferences(self, state):
+        # Decisions are the source of truth. This avoids a second, separately committed preference store.
+        rules = []
+        for run in reversed(self.runs()):
+            if (run["workspace"], run["backend"]) != (state["workspace"], state["backend"]):
+                continue
+            for question in run["questions"]:
+                rule = question.get("remember")
+                if rule and rule not in rules:
+                    rules.append(rule)
+        return rules

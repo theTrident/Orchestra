@@ -1,0 +1,200 @@
+import copy
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from ttwf.demo import Demo, GOAL, action, job, result
+from ttwf.engine import Runner
+from ttwf.protocol import validate_lead, validate_worker
+from ttwf.store import Store, WorkflowError
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / "state")
+        self.run = self.store.create(GOAL, self.temp.name, "demo")
+
+    def drive(self, **options):
+        return Runner(self.store).drive(self.run, **options)
+
+    def test_wait_and_resume_never_dispatch_again(self):
+        waiting = self.drive()
+        self.assertEqual(self.drive(), waiting)
+        old_threads = copy.deepcopy(waiting["workers"])
+        done = self.drive(answer=("Q1", "budget"))
+        self.assertEqual(done["workers"], old_threads)
+        self.assertEqual(self.drive(), done)
+        self.assertIn("Teal", done["result"])
+
+    def test_saved_option_and_worker_labels_survive_a_language_change(self):
+        saved = self.drive()
+        analyst = saved["tasks"][2]["worker"]
+        saved["workers"]["archived-analyst"] = saved["workers"].pop(analyst)
+        saved["tasks"][2]["worker"] = "archived-analyst"
+        saved["questions"][0]["options"] = ["Lower quote", "Larger room"]
+        self.store.save(saved)
+        done = self.drive(answer=("Q1", "2"))
+        self.assertEqual(done["phase"], "done")
+        self.assertEqual(done["tasks"][-1]["worker"], "archived-analyst")
+        self.assertEqual(done["workers"], saved["workers"])
+        self.assertIn("Orange Hall", done["result"])
+
+    def test_stale_answers_and_blank_answers_leave_state_intact(self):
+        saved = self.drive()
+        for reply in (("Q2", "capacity"), ("Q1", " \n")):
+            with self.assertRaises(WorkflowError):
+                self.drive(answer=reply)
+            self.assertEqual(self.store.read(self.run), saved)
+        final = self.drive(answer=("Q1", "capacity"))
+        with self.assertRaises(WorkflowError):
+            self.drive(answer=("Q1", "budget"))
+        self.assertEqual(self.store.read(self.run), final)
+
+    def test_ambiguous_answer_produces_new_question(self):
+        self.drive()
+        second = self.drive(answer=("Q1", "I need more information"))
+        self.assertEqual(second["questions"][-1]["id"], "Q2")
+        with self.assertRaises(WorkflowError):
+            self.drive(answer=("Q1", "capacity"))
+        self.assertIn("Orange", self.drive(answer=("Q2", "capacity"))["result"])
+
+    def test_explicit_preferences_are_workspace_and_backend_scoped(self):
+        self.drive()
+        self.drive(answer=("Q1", "Capacity first"), remember="Prefer capacity when choosing a venue in this workspace")
+        new = self.store.create("New synthetic task", self.temp.name, "demo")
+        state = self.store.read(new)
+        self.assertEqual(self.store.preferences(state), ["Prefer capacity when choosing a venue in this workspace"])
+        self.assertEqual(self.store.preferences({**state, "backend": "codex"}), [])
+        self.assertEqual(self.store.preferences({**state, "workspace": "/different"}), [])
+
+    def test_one_time_decision_does_not_become_preference(self):
+        self.drive()
+        done = self.drive(answer=("Q1", "Choose capacity for this run"))
+        self.assertEqual(self.store.preferences(done), [])
+
+    def test_driver_exclusion_allows_snapshot_read(self):
+        with self.store.lock(self.run):
+            with self.assertRaisesRegex(WorkflowError, "active"):
+                self.drive()
+            self.assertEqual(self.store.read(self.run)["phase"], "lead")
+
+    def test_parallel_workers_overlap(self):
+        barrier = threading.Barrier(2, timeout=5)
+        class Parallel(Demo):
+            def turn(self, role, thread, ctx, notify):
+                if ctx.get("worker") in ("Teal", "Orange"):
+                    barrier.wait()
+                return super().turn(role, thread, ctx, notify)
+        state = Runner(self.store, backend=Parallel()).drive(self.run)
+        self.assertEqual(state["phase"], "waiting")
+
+    def test_crashed_worker_turn_is_not_automatically_replayed(self):
+        saved = self.drive()
+        # Model the exact on-disk snapshot left between running a command and committing its reply.
+        task = saved["tasks"][-1]
+        task.update(status="running", result=None)
+        saved.update(phase="workers", questions=[])
+        before = [t.copy() for t in saved["tasks"][:-1]]
+        self.store.save(saved)
+        with self.assertRaisesRegex(WorkflowError, "retry"):
+            self.drive()
+        resumed = self.drive(retry=True)
+        self.assertEqual(resumed["tasks"][:-1], before)
+        self.assertEqual(resumed["phase"], "waiting")
+        self.assertEqual(resumed["workers"], saved["workers"])
+
+    def test_invalid_lead_output_can_retry_same_thread(self):
+        class Broken(Demo):
+            def turn(self, role, thread, ctx, notify):
+                notify("thread", "demo-recover")
+                return {"bad": True}
+        with self.assertRaisesRegex(WorkflowError, "invalid"):
+            Runner(self.store, backend=Broken()).drive(self.run)
+        saved = self.store.read(self.run)
+        self.assertEqual(saved["lead"], {"thread": "demo-recover", "status": "error"})
+        self.assertEqual(saved["tasks"], [])
+        self.assertEqual(self.drive(retry=True)["lead"]["thread"], "demo-recover")
+
+    def test_bad_worker_result_preserves_other_deliveries(self):
+        class Broken(Demo):
+            def worker(self, ctx):
+                if ctx["worker"] == "Orange":
+                    return {"summary": "incomplete"}
+                return super().worker(ctx)
+        with self.assertRaisesRegex(WorkflowError, "delivery"):
+            Runner(self.store, backend=Broken()).drive(self.run)
+        saved = self.store.read(self.run)
+        self.assertEqual([t["status"] for t in saved["tasks"]], ["done", "error"])
+        final = self.drive(retry=True)
+        self.assertEqual(final["tasks"][0], saved["tasks"][0])
+
+    def test_followup_reuses_main_thread(self):
+        self.drive()
+        done = self.drive(answer=("Q1", "capacity"))
+        class Follow(Demo):
+            def turn(self, role, thread, ctx, notify):
+                assert thread == done["lead"]["thread"]
+                assert ctx["goals"][-1] == "Explain the difference from the previous round"
+                assert ctx["previous_results"] == [{"goal": GOAL, "result": done["result"]}]
+                assert set(ctx["workers"]) == set(done["workers"])
+                assert len(ctx["tasks"]) == 4
+                assert ctx["decisions"][-1]["answer"] == "capacity"
+                return action("finish", "Difference of 30 yuan")
+        state = Runner(self.store, backend=Follow()).drive(self.run, followup="Explain the difference from the previous round")
+        self.assertEqual(state["result"], "Difference of 30 yuan")
+
+    def test_an_old_terminal_cannot_submit_another_task_over_a_new_assignment(self):
+        self.drive()
+        self.drive(answer=("Q1", "budget"))
+        second = self.drive(followup="Check both venues for 141 guests.", expected_goal_count=1)
+        self.assertIn("short by 1 seat.", second["result"])
+        with self.assertRaisesRegex(WorkflowError, "Another terminal"):
+            self.drive(followup="Check both venues for 70 guests.", expected_goal_count=1)
+        with self.assertRaisesRegex(WorkflowError, "guest count"):
+            self.drive(followup="An unsupported offline task", expected_goal_count=2)
+        self.assertEqual(self.store.read(self.run), second)
+
+    def test_saved_team_can_pick_up_multiple_assignments_from_older_snapshots(self):
+        self.drive()
+        saved = self.drive(answer=("Q1", "budget"))
+        for task in saved["tasks"]:
+            del task["assignment"]
+        self.store.save(saved)
+        previous = saved
+        for guests in (1, 100, 140, 999999):
+            noun = "guest" if guests == 1 else "guests"
+            state = self.drive(followup=f"Check both venues for {guests} {noun}.")
+            self.assertEqual(state["workers"], saved["workers"])
+            self.assertEqual(state["lead"], saved["lead"])
+            self.assertEqual(state["tasks"][:-3], previous["tasks"])
+            latest = state["tasks"][-3:]
+            self.assertEqual(latest[2]["inputs"], [latest[0]["id"], latest[1]["id"]])
+            self.assertEqual([t["assignment"] for t in latest], [len(state["goals"])]*3)
+            self.assertIn(f"For {guests} {noun}:", state["result"])
+            previous = state
+
+    def test_invalid_workspace_and_run_ids(self):
+        with self.assertRaises(WorkflowError):
+            self.store.create("goal", Path(self.temp.name)/"missing", "demo")
+        with self.assertRaises(WorkflowError):
+            self.store.create(" ", self.temp.name, "demo")
+        for value in ("../escape", "", "a"*12):
+            with self.assertRaises(WorkflowError):
+                self.store.read(value)
+
+    def test_model_actions_reject_unmet_deps_duplicate_workers_and_wrong_shapes(self):
+        snapshot = self.store.read(self.run)
+        snapshot["tasks"] = [{"id":"T1", "status":"done"}, {"id":"T2", "status":"running"}]
+        for reply in (action("delegate", "x"), action("ask", "x", [job("a","work")]),
+                      action("delegate", "x", [job("a", "x", "T2")]),
+                      action("delegate", "x", [job("a", "x", "T1","T1")]),
+                      action("delegate", "x", [job("a", "x"), job("a", "y")]),
+                      action("delegate", "x", [job("../a", "x")]), {"action":"finish"}):
+            with self.subTest(reply=reply), self.assertRaises(WorkflowError):
+                validate_lead(reply, snapshot)
+        with self.assertRaises(WorkflowError):
+            validate_worker(result("  "))

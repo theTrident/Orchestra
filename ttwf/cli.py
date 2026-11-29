@@ -1,0 +1,383 @@
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from textwrap import shorten
+
+from .demo import GOAL, seating_goal
+from .engine import Runner
+from .store import Store, WorkflowError
+from .terminal import Terminal
+from .watch import inspect_worker, inspection
+
+PHASE = {"lead": "Lead working", "workers": "Workers running", "waiting": "Awaiting your decision", "done": "Completed"}
+
+def worker_count(value):
+    try:
+        number = int(value)
+        if number > 0:
+            return number
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Choose a positive number of workers")
+
+
+def team_options(command, dest):
+    group = command.add_mutually_exclusive_group()
+    group.add_argument("--workers", type=worker_count, dest=dest, metavar="N", help="Use this many named workers")
+    group.add_argument("--solo", dest=dest, action="store_const", const=0, help="Use only the lead Codex session")
+
+
+def parser():
+    p = argparse.ArgumentParser(prog="codex-work", description="Run codex-work in your project and describe a task to the lead.")
+    team_options(p, "prompt_workers")
+    sub = p.add_subparsers(dest="cmd")
+    start = sub.add_parser("start", help="Start a workflow with real Codex sessions")
+    start.add_argument("goal", help="Task for the lead session")
+    team_options(start, "workers")
+    start.add_argument("--workspace", default=".", help="Working directory shared by the sessions")
+    start.add_argument("--sandbox", choices=["read-only", "workspace-write"], help="Sandbox mode (default: use the Codex configuration)")
+    demo = sub.add_parser("demo", help="Try the offline demo or a live engineering exercise")
+    demo.add_argument("case", nargs="?", choices=("dma", "telemetry"), help="Engineering exercise using a signed-in Codex")
+    cont = sub.add_parser("resume", help="Continue a run or return to its open question")
+    cont.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
+    cont.add_argument("--retry", action="store_true", help="Retry a failed or interrupted turn")
+    answer = sub.add_parser("answer", help="Answer an open question and continue the run")
+    answer.add_argument("run")
+    answer.add_argument("question", help="Question ID, for example Q1")
+    answer.add_argument("text")
+    answer.add_argument("--remember", metavar="RULE", help="Save a preference for this workspace and backend")
+    more = sub.add_parser("followup", help="Give a follow-up task to the same lead session")
+    more.add_argument("run")
+    more.add_argument("text")
+    for command in (start, demo, cont, answer, more):
+        group = command.add_mutually_exclusive_group()
+        group.add_argument("--interactive", dest="interactive", action="store_true", help="Wait for decisions and follow-up tasks in this terminal")
+        batch_help = ("Pause the offline demo at a question or use simulated decisions in an engineering exercise"
+                      if command is demo else "Return to the shell when the run needs input or finishes")
+        group.add_argument("--batch", dest="interactive", action="store_false", help=batch_help)
+        command.set_defaults(interactive=None)
+    status = sub.add_parser("status", help="Show sessions, deliveries, and open questions")
+    status.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
+    status.add_argument("--json", action="store_true", help="Print the full state and event history as JSON")
+    worker = sub.add_parser("worker", help="Inspect one worker by name or task ID")
+    worker.add_argument("name")
+    worker.add_argument("--run", help="Run ID (defaults to this workspace)")
+    worker.add_argument("--watch", action="store_true", help="Follow reported activity and deliveries")
+    sub.add_parser("list", help="List saved runs")
+    return p
+
+
+def progress(state):
+    return "Turn failed (retry available)" if state["error"] else PHASE[state["phase"]]
+
+
+def resume_command(state):
+    if state["workspace"] == str(Path.cwd()):
+        return "codex-work resume"
+    return f"codex-work resume {state['id']}"
+
+
+def show(state, interactive=False):
+    if not interactive:
+        print(f"Run {state['id']} | {state['backend']} | {progress(state)}", flush=True)
+        print(f"Workspace   {state['workspace']}")
+    print(f"Task {len(state['goals'])}      {shorten(state['goals'][-1], width=140)}")
+    if not interactive:
+        print(f"Lead session     {state['lead']['thread'] or 'pending'}")
+        for name, actor in state["workers"].items():
+            print(f"Worker session   {name}  {actor['thread'] or 'pending'}")
+        for task in state["tasks"]:
+            result = task.get("result") or {}
+            sources = " <- " + ", ".join(task["inputs"]) if task["inputs"] else ""
+            print(f"  {task['id']} [{task['status']}] {task['worker']}{sources}  {result.get('summary') or task['instruction']}")
+    if state["error"]:
+        print(f"Last error   {state['error']}")
+    if state["phase"] == "waiting":
+        q = state["questions"][-1]
+        print(f"\n{q['id']}  {q['text']}")
+        for index, option in enumerate(q["options"], 1):
+            print(f"  {index}. {option}")
+        if q["recommendation"]:
+            print("Recommendation   " + q["recommendation"])
+        if not interactive:
+            print(f"To answer, run {resume_command(state)}.")
+    if state["phase"] == "done":
+        print("\nLead conclusion\n" + state["result"])
+    sys.stdout.flush()
+
+
+def read_line(label, draft=""):
+    if draft:
+        import readline
+        readline.set_startup_hook(lambda: readline.insert_text(draft))
+    try:
+        return input(label).strip()
+    except EOFError:
+        return "/quit"
+    finally:
+        if draft:
+            readline.set_startup_hook()
+
+
+def last_update(state):
+    return state.get("updated") or state["created"]
+
+
+def workspace_runs(store, include_history):
+    here = str(Path.cwd())
+    runs = [s for s in store.runs(on_error=lambda exc: print(exc, file=sys.stderr)) if s["workspace"] == here]
+    runs.sort(key=lambda s: (s["phase"] != "done", last_update(s)), reverse=True)
+    if include_history:
+        return runs
+    unfinished = [s for s in runs if s["phase"] != "done"]
+    if unfinished or not runs:
+        return unfinished
+    # Snapshots can share a timestamp. Let the caller choose if the latest times tie.
+    latest = last_update(runs[0])
+    return [s for s in runs if last_update(s) == latest]
+
+
+def select_run(store, args, interactive, terminal=None):
+    if args.run:
+        return args.run
+    runs = workspace_runs(store, include_history=args.cmd == "resume" and interactive)
+    human_status = args.cmd == "status" and not args.json
+    if not runs:
+        message = "No runs in this workspace. Start a task with codex-work."
+        if human_status:
+            print(message)
+            return None
+        raise WorkflowError(message)
+    if len(runs) == 1:
+        return runs[0]["id"]
+    choices = {str(i): state for i, state in enumerate(runs, 1)}
+    rows = "\n".join(f"  {number}. {s['id']}  {last_update(s)}  {progress(s)}  {shorten(s['goals'][-1], width=88)}"
+                     for number, s in choices.items())
+    if human_status:
+        if terminal:
+            terminal.teams("Teams in this workspace", runs, progress)
+            terminal.prose("Use codex-work resume to choose a team.")
+        else:
+            print(f"Matching runs in this workspace\n{rows}\nUse codex-work resume to choose a run.")
+        return None
+    if args.cmd != "resume" or not interactive:
+        if args.cmd == "worker":
+            raise WorkflowError(f"Choose a run with codex-work worker NAME --run RUN_ID.\n{rows}")
+        raise WorkflowError(f"Multiple runs match. Use codex-work {args.cmd} RUN_ID.\n{rows}")
+    if terminal:
+        terminal.teams("Choose a team", runs, progress, numbered=True)
+        terminal.prose("Enter for team 1   /quit to leave")
+        prompt = terminal.prompt("Team number")
+    else:
+        print(f"Choose a team in this workspace\n{rows}")
+        prompt = "Team number (Enter for 1, /quit to leave)> "
+    while True:
+        choice = read_line(prompt) or "1"
+        if choice == "/quit":
+            return None
+        if choice in choices:
+            return choices[choice]["id"]
+        print(f"Enter a number from 1 to {len(runs)}.")
+
+
+def next_prompt(state, terminal):
+    if terminal:
+        return terminal.next_prompt(state)
+    show(state, interactive=True)
+    if state["phase"] == "waiting":
+        if state["questions"][-1]["options"]:
+            return "Your decision (number or text, /quit to leave)> "
+        return "Your decision (/quit to leave)> "
+    if state["backend"] == "demo":
+        return "Guests for the next exhibition with this team (/quit to leave)> "
+    return "Next task for this team (/quit to leave)> "
+
+
+def interact(drive, store, state, terminal):
+    prompt = next_prompt(state, terminal)
+    while True:
+        waiting = state["phase"] == "waiting"
+        draft = terminal.draft if terminal else ""
+        if draft:
+            terminal.draft = ""
+            print("Your unsent draft is ready to edit.")
+        text = read_line(prompt, draft)
+        if text == "/quit":
+            print(f"Saved. Continue with {resume_command(state)}.")
+            return
+        if not text:
+            continue
+        command, _, arg = text.partition(" ")
+        try:
+            message = inspection(store, state["id"], text, active=False)
+        except (OSError, WorkflowError) as exc:
+            message = str(exc)
+        if message is not None:
+            print(message)
+            continue
+        if command in ("/next", "/lead", "/after"):
+            try:
+                state = drive(command=text)
+            except WorkflowError as exc:
+                snapshot = store.read(state["id"])
+                if snapshot.get("error") or snapshot["phase"] in ("workers", "lead"):
+                    raise
+                print(exc)
+                continue
+            prompt = next_prompt(state, terminal)
+            continue
+        if waiting:
+            q = state["questions"][-1]
+            remember = None
+            if text.startswith("/remember "):
+                text = remember = text.removeprefix("/remember ").strip()
+            state = drive(answer=(q["id"], text), remember=remember)
+        else:
+            if state["backend"] == "demo":
+                text = seating_goal(text)
+                if text is None:
+                    print("Enter a guest count from 1 to 999999 or /quit.")
+                    continue
+            state = drive(followup=text, expected_goal_count=len(state["goals"]))
+        prompt = next_prompt(state, terminal)
+
+
+def report(event):
+    print(f"  [{event['kind']}] {event['text']}", flush=True)
+
+
+def report_interactive(event):
+    kind = event["kind"]
+    if kind == "work":
+        sources = " using results from " + ", ".join(event["inputs"]) if event["inputs"] else ""
+        line = f"{event['actor']} is working on {event['task']}{sources}."
+    elif kind == "delivered":
+        line = f"{event['actor']} sent {event['task']} to the lead."
+    elif kind == "delegate":
+        line = shorten(event["text"], width=100)
+    elif kind in {"lead", "subagent", "retry", "error"}:
+        line = event["text"]
+    else:
+        return
+    print(f"  {line}", flush=True)
+
+
+def main(argv=None):
+    p = parser()
+    args = p.parse_args(argv)
+    requested = args.prompt_workers
+    run_id = None
+    terminal = Terminal.current()
+    prompted = args.cmd is None
+    try:
+        if prompted:
+            if terminal:
+                terminal.welcome()
+                prompt = terminal.prompt("Task for the lead")
+            else:
+                prompt = "Task for the lead (/demo to practice, /resume to continue, /solo for lead only, /quit to exit)> "
+            text = read_line(prompt)
+            while text:
+                selection, _, remainder = text.partition(" ")
+                if selection not in ("/solo", "/workers"):
+                    break
+                if selection == "/solo":
+                    requested = 0
+                    print("Using the lead session only.")
+                else:
+                    parts = remainder.split(maxsplit=1)
+                    try:
+                        requested = worker_count(parts[0] if parts else "")
+                        print(f"Team size set to {requested}.")
+                    except argparse.ArgumentTypeError as exc:
+                        print(exc)
+                        text = read_line(prompt)
+                        continue
+                    remainder = parts[1] if len(parts) > 1 else ""
+                text = remainder.strip() or read_line(prompt)
+            if not text or text == "/quit":
+                return 0
+            command = [text[1:], "--interactive"] if text in {"/demo", "/resume"} else ["start", "--interactive", "--", text]
+            args = p.parse_args(command)
+        interactive = getattr(args, "interactive", None)
+        if interactive is None:
+            interactive = sys.stdin.isatty()
+        if not interactive:
+            terminal = None
+        if args.cmd == "demo" and args.case:
+            script = Path(__file__).resolve().parents[1] / "tests/engineering_cases.py"
+            command = [sys.executable, "-B", str(script), args.case]
+            if interactive:
+                command.append("--interactive")
+            os.execv(sys.executable, command)
+        store = Store()
+        if args.cmd == "list":
+            runs = store.runs(on_error=lambda exc: print(str(exc), file=sys.stderr))
+            if terminal:
+                terminal.teams("Saved teams", runs, progress)
+            else:
+                for state in runs:
+                    print(f"{state['id']}  {PHASE[state['phase']]}  {state['backend']}  {state['goals'][-1]}")
+            return 0
+        if args.cmd in {"resume", "status", "worker"}:
+            run_id = select_run(store, args, interactive, terminal)
+            if run_id is None:
+                return 0
+        if args.cmd == "worker":
+            inspect_worker(store, run_id, args.name, args.watch)
+            return 0
+        if args.cmd == "status":
+            state = store.read(run_id)
+            if args.json:
+                print(json.dumps(state, ensure_ascii=False, indent=2))
+            elif terminal:
+                terminal.status(state, progress(state), resume_command(state))
+            else:
+                show(state)
+            return 0
+        if args.cmd in ("start", "demo"):
+            demo = args.cmd == "demo"
+            size = getattr(args, "workers", None)
+            if size is not None and requested is not None and size != requested:
+                raise WorkflowError("Choose a single team size or solo mode for this run.")
+            if size is None:
+                size = requested
+            run_id = store.create(GOAL if demo else args.goal, "." if demo else args.workspace,
+                                  "demo" if demo else "codex", None if demo else args.sandbox,
+                                  None if demo else size)
+        elif args.cmd in {"answer", "followup"}:
+            run_id = args.run
+        if terminal:
+            terminal.session(store.read(run_id), prompted, show_task=args.cmd != "followup")
+            reporter = terminal.report
+        else:
+            print(f"Run ID  {run_id}", flush=True)
+            if interactive:
+                print("Progress appears here automatically. Reply when prompted.", flush=True)
+            reporter = report_interactive if interactive else report
+        runner = Runner(store, reporter)
+
+        def drive(**options):
+            return runner.drive(run_id, interaction=terminal.working if terminal else None, **options)
+
+        if args.cmd == "answer":
+            state = drive(answer=(args.question, args.text), remember=args.remember)
+        elif args.cmd == "followup":
+            state = drive(followup=args.text)
+        else:
+            state = drive(retry=getattr(args, "retry", False))
+        if interactive:
+            interact(drive, store, state, terminal)
+        else:
+            show(state)
+        return 0
+    except (WorkflowError, OSError, ValueError) as exc:
+        print(f"codex-work: {exc}", file=sys.stderr)
+        if run_id and args.cmd != "status":
+            print(f"Inspect the run with codex-work status {run_id}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nStopped. The run state has been saved.", file=sys.stderr)
+        return 130

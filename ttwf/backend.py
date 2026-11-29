@@ -1,0 +1,178 @@
+"""Codex exec adapter. Each actor owns a persistent Codex thread."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from .protocol import LEAD, WORKER
+from .store import WorkflowError
+
+ROOT = Path(__file__).resolve().parents[1]
+LEAD_SKILL = ROOT / ".agents/skills/tt-workflow/SKILL.md"
+WORKER_ROLE = """You own the task in instruction and its constraints. The goals describe the team's purpose. The lead collects the team's evidence and enforces team-wide completion conditions. Return done as soon as your own deliverable is verified, even when other workers or suites are still running.
+Use the upstream evidence in inputs and your existing thread. Complete related local steps in the same turn. Run independent commands concurrently when they can safely share resources. Use a checkpoint only for a useful partial handoff that warrants another turn. Put confirmed findings in evidence so later turns can reuse them.
+If your own deliverable requires another worker's final result, return use_delivery with its name in peer and save your progress in evidence. The scheduler supplies its recorded result in inputs when available. Use ask_peer for a specific question requiring new reasoning or interim findings. Put the question in summary and the worker name in peer. The answer arrives in peer_replies. In a peer_request turn, return done or needs_input with the answer. Use an empty peer for all other outcomes.
+Use native subagents for substantial independent work or verification, and honor an explicit request to use them or work alone. If required delegation is unavailable, return needs_input.
+If a decision is missing, return needs_input with a specific question for the lead. Write all instructions, questions, findings, and generated files in English. Return a response matching the supplied JSON schema."""
+LEAD_FORMAT = """You are the lead session. Return one JSON object matching the supplied schema for each turn.
+For delegate, give each job a stable worker name and an actionable instruction. In inputs use completed task IDs or @worker to depend on a sibling in the same dispatch, even when listed later. Declare genuine prerequisites at the start.
+With team_size=null, use your own tools for a task one session can complete efficiently. With team_size=0, perform the assignment yourself and return finish or ask. For a positive size, assign exactly that many named workers distinct contributions in the first dispatch. Reuse a worker name to continue its thread. For ask, include the question, options, and recommendation.
+The last item in goals is the current assignment. On a new assignment, reuse the relevant names in workers. The earlier conclusions are in previous_results. Each delivery with a known assignment number identifies the goal that produced it. Pass the needed earlier and current deliveries to the next worker using inputs.
+Use finish for the conclusion. Use [] for unused arrays and an empty string for unused strings. A task marked done has delivered a response.
+Operator messages apply to the current assignment. When live_review is present, operator_updates contains the new messages to handle. Return adjust. Answer progress questions from the supplied task states, checkpoints and deliveries with jobs=[]. Add a job only for an actual change in instructions, dependencies or assigned work. Reference dependencies by @worker or task ID. Cite revisions in preference to older deliveries. A superseded plan was never dispatched.
+A worker with outcome=needs_input needs guidance. Delegate when the task calls for it. Use English for worker names, actions, questions, reports, and other authored text."""
+
+
+def codex_bin():
+    override = os.environ.get("TT_CODEX_BIN")
+    if override:
+        binary = shutil.which(override)
+        if not binary:
+            raise WorkflowError(f"Executable configured in TT_CODEX_BIN was not found: {override}")
+        return binary
+    binary = shutil.which("codex")
+    if binary:
+        return binary
+    shared = Path("/tools/codex/0.148.0/codex")
+    if os.access(shared, os.X_OK):
+        return str(shared)
+    raise WorkflowError("Codex was not found. Set TT_CODEX_BIN or run codex-work demo for the offline example.")
+
+
+def signal_group(process, signum):
+    try:
+        os.killpg(process.pid, signum)
+    except ProcessLookupError:
+        pass
+
+
+class Codex:
+    def __init__(self, driver_fd=None):
+        self.driver_fd = driver_fd
+        self.executable = codex_bin()
+        self.children = set()
+        self.guard = threading.Lock()
+        self.stopping = False
+
+    def cancel(self):
+        with self.guard:
+            self.stopping = True
+            pending = [process for process in self.children if process.poll() is None]
+            for process in pending:
+                signal_group(process, signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        for process in pending:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                signal_group(process, signal.SIGKILL)
+
+    def turn(self, role, thread, context, notify):
+        schema = LEAD if role == "lead" else WORKER
+        guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
+        prompt = f"tt-workflow role={role}\n" + guide + "\n\nTurn context (JSON)\n" + json.dumps(context, ensure_ascii=False)
+        with tempfile.TemporaryDirectory(prefix="ttwf-schema-") as temp, tempfile.TemporaryFile() as errors:
+            path = Path(temp) / "reply.json"
+            path.write_text(json.dumps(schema), encoding="utf-8")
+            cmd = [self.executable, "exec"]
+            if thread:
+                cmd.append("resume")
+            cmd += ["--json", "--skip-git-repo-check", "--output-schema", str(path)]
+            if context.get("team_size") == 0:
+                cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
+            if context.get("sandbox"):
+                cmd.extend(["-c", "sandbox_mode=" + json.dumps(context["sandbox"])])
+            if thread:
+                cmd.append(thread)
+            cmd.append("-")
+            if self.driver_fd is not None:
+                cmd = [sys.executable, "-I", "-B", str(Path(__file__).with_name("lease_exec.py")), *cmd]
+            with self.guard:
+                if self.stopping:
+                    raise WorkflowError("This turn was cancelled")
+                process = subprocess.Popen(cmd, cwd=context["workspace"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                           stderr=errors, text=True, encoding="utf-8", start_new_session=True,
+                                           pass_fds=() if self.driver_fd is None else (self.driver_fd,))
+                self.children.add(process)
+            try:
+                return self._read(process, prompt, thread, notify, errors)
+            finally:
+                if process.poll() is None:
+                    signal_group(process, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        signal_group(process, signal.SIGKILL)
+                        process.wait()
+                if not process.stdin.closed:
+                    try:
+                        process.stdin.close()
+                    except BrokenPipeError:
+                        pass
+                process.stdout.close()
+                with self.guard:
+                    self.children.discard(process)
+
+    @staticmethod
+    def _read(process, prompt, thread, notify, errors):
+        try:
+            process.stdin.write(prompt)
+            process.stdin.close()
+        except BrokenPipeError:
+            pass
+        final, problem, completed = "", "", False
+        for line in process.stdout:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            kind = event.get("type")
+            item = event.get("item") or {}
+            if kind == "thread.started":
+                reported = event.get("thread_id")
+                if not isinstance(reported, str) or not reported.strip():
+                    raise WorkflowError("Codex returned an invalid thread ID")
+                if thread and thread != reported:
+                    raise WorkflowError("Codex resumed a different thread. Handoff stopped.")
+                thread = reported
+                notify("thread", reported)
+            elif kind == "turn.started":
+                final, problem, completed = "", "", False
+            elif kind == "item.completed" and item.get("type") == "agent_message":
+                final = item["text"]
+            elif kind == "item.completed" and item.get("type") in ("collab_tool_call", "collab_agent_tool_call"):
+                notify("subagent", {k: item[k] for k in ("tool", "receiver_thread_ids", "status") if k in item})
+            elif kind in ("item.started", "item.completed") and item.get("type") == "command_execution":
+                command = str(item.get("command", ""))[:1200]
+                if kind == "item.started":
+                    notify("activity", "Command  " + command)
+                else:
+                    output = str(item.get("aggregated_output") or "")
+                    tail = ("[Earlier output omitted]\n" + output[-4000:]) if len(output) > 4000 else output
+                    notify("activity", f"Exit {item.get('exit_code')}  {command}\n{tail}".rstrip())
+            elif kind == "item.completed" and item.get("type") == "file_change":
+                notify("activity", "File changes  " + json.dumps(item.get("changes", []), ensure_ascii=False)[:4000])
+            elif kind == "turn.completed":
+                completed = True
+            elif kind == "turn.failed":
+                error = event.get("error") or {}
+                detail = error.get("message") if isinstance(error, dict) else str(error)
+                raise WorkflowError(detail or event.get("message") or "Codex reported a failed turn")
+            elif kind == "error":
+                error = event.get("error") or {}
+                problem = event.get("message") or (error.get("message", "") if isinstance(error, dict) else str(error))
+        code = process.wait()
+        if code or not (thread and completed and final):
+            errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, errors.tell() - 1600))
+            detail = problem or errors.read().decode("utf-8", errors="replace").strip() or "Incomplete Codex turn"
+            raise WorkflowError(f"Codex did not complete the turn (exit {code}): {detail}")
+        try:
+            return json.loads(final)
+        except json.JSONDecodeError as exc:
+            raise WorkflowError("The final Codex response is not valid JSON") from exc

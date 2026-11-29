@@ -1,0 +1,99 @@
+"""Plan task dependencies without changing saved deliveries."""
+from graphlib import CycleError, TopologicalSorter
+
+from .store import WorkflowError
+
+
+def check_dependencies(graph):
+    try:
+        tuple(TopologicalSorter(graph).static_order())
+    except CycleError as exc:
+        raise WorkflowError("Circular task dependency: " + " -> ".join(exc.args[1])) from exc
+
+
+def plan_jobs(state, jobs, live=False):
+    tasks = state["tasks"]
+    assignment = len(state["goals"])
+    by_id = {t["id"]: t for t in tasks}
+    latest = {t["worker"]: t for t in tasks if "worker" in t and t.get("assignment", 1) == assignment}
+    named = {name: t["id"] for name, t in latest.items()}
+    planned = {}
+    next_id = len(tasks) + 1
+    for job in jobs:
+        name = job["worker"]
+        old = latest.get(name) if live else None
+        if old and old["status"] != "done":
+            item = dict(old)
+            constraints = old.get("constraints", [])
+            if job["instruction"] != old["instruction"] and job["instruction"] not in constraints:
+                item["constraints"] = [*constraints, job["instruction"]]
+        else:
+            item = dict(id=f"T{next_id}", assignment=assignment, worker=name, instruction=job["instruction"],
+                        status="ready", inputs=[], result=None)
+            next_id += 1
+            if old:
+                item.update(supersedes=old["id"], inputs=[old["id"]], instruction=old["instruction"],
+                            constraints=[*old.get("constraints", []), job["instruction"]])
+        planned[item["id"]] = item
+        named[name] = item["id"]
+
+    allowed = {t["id"] for t in tasks if t["status"] == "done" or (live and t.get("assignment", 1) == assignment)}
+    allowed.update(planned)
+    for job in jobs:
+        item = planned[named[job["worker"]]]
+        deps = [named.get(ref[1:]) if ref.startswith("@") else ref for ref in job["inputs"]]
+        if not set(deps).issubset(allowed) or len(set(deps)) != len(deps):
+            raise WorkflowError("An input must identify a task or a named worker in this assignment")
+        item["inputs"] = list(dict.fromkeys([*item["inputs"], *deps]))
+        old = by_id.get(item["id"])
+        if old and item != old:
+            item["revision"] = old.get("revision", 0) + 1
+
+    replacements = {t["supersedes"]: t["id"] for t in planned.values() if t["id"] not in by_id and "supersedes" in t}
+    if replacements:
+        for task in tasks:
+            item = planned.get(task["id"], task)
+            if item["status"] == "done" or not any(ref in replacements for ref in item["inputs"]):
+                continue
+            updated = dict(item, inputs=[replacements.get(ref, ref) for ref in item["inputs"]])
+            updated["revision"] = task.get("revision", 0) + 1
+            planned[item["id"]] = updated
+
+    graph = {tid: t.get("inputs", []) for tid, t in {**by_id, **planned}.items()}
+    check_dependencies(graph)
+    return {tid: task for tid, task in planned.items() if task != by_id.get(tid)}
+
+
+def delivery_input(state, task, worker):
+    """Resolve a mid-task dependency before changing the requester's persisted inputs."""
+    source = find_task(state, "@" + worker, current=True)
+    if source is None or source["worker"] == task["worker"]:
+        raise WorkflowError("Choose a different worker with a task in this assignment.")
+    tid = source["id"]
+    if tid in task["inputs"]:
+        raise WorkflowError(f"The delivery from {tid} is already in this worker's inputs.")
+    graph = {t["id"]: t["inputs"] for t in state["tasks"]}
+    graph[task["id"]] = [*task["inputs"], tid]
+    check_dependencies(graph)
+    return tid
+
+
+def commit_jobs(state, planned):
+    existing = {t["id"]: t for t in state["tasks"]}
+    for tid, task in planned.items():
+        state["workers"].setdefault(task["worker"], {"thread": None})
+        if tid in existing:
+            existing[tid].update(task)
+        else:
+            state["tasks"].append(task)
+
+
+def find_task(state, selector, current=False):
+    tasks = state["tasks"]
+    if current:
+        tasks = [t for t in tasks if t.get("assignment", 1) == len(state["goals"])]
+    by_id = next((t for t in tasks if t["id"] == selector), None)
+    if by_id:
+        return by_id
+    name = selector.removeprefix("@")
+    return next((t for t in reversed(tasks) if t["worker"] == name), None)
