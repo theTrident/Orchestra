@@ -178,6 +178,61 @@ class Terminal(unittest.TestCase):
         self.call("start", "Synthetic test", "--batch", ok=False)
         self.assertIn("Synthetic test", self.call("list"))
 
+    def test_backend_selection_and_preflight(self):
+        self.env.update(TT_AGY_BIN="/no-such-agy", TT_CODEX_BIN="/no-such-codex")
+        for invocation, stdin in [
+            (("--backend", "agy", "start", "Synthetic task"), None),
+            (("start", "--backend", "antigravity", "Synthetic task"), None),
+            (("--backend", "gemini"), "Synthetic task\n"),
+            ((), "/backend invalid discarded text\n/backend agy Synthetic task\n"),
+        ]:
+            with self.subTest(invocation=invocation):
+                result = self.invoke(*invocation, stdin=stdin)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("/no-such-agy", result.stderr)
+                run = re.search(r"Run ID  ([0-9a-f]+)", result.stdout)[1]
+                state = json.loads(self.call("status", run, "--json"))
+                self.assertEqual((state["backend"], state["goals"]), ("agy", ["Synthetic task"]))
+        before = self.call("list")
+        for options in (("--solo",), ("--sandbox", "read-only"), ("--sandbox", "workspace-write")):
+            self.call("start", "Synthetic task", "--backend", "agy", *options, ok=False)
+        self.assertEqual(self.call("list"), before)
+
+    def test_backend_override_is_resolved_before_workspace_change(self):
+        work = Path(self.tmp.name) / "project"
+        work.mkdir()
+        self.env["TT_AGY_BIN"] = "./provider"
+        for folder in (Path(self.tmp.name), work):
+            launcher = folder / "provider"
+            launcher.write_text(f"#!/bin/sh\necho chosen-{folder.name} >&2\nexit 1\n")
+            launcher.chmod(0o700)
+        result = self.invoke("start", "Check executable selection", "--workspace", str(work), "--backend", "agy")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("chosen-" + Path(self.tmp.name).name, result.stderr)
+        self.assertNotIn("chosen-project", result.stderr)
+
+    def test_explicit_resume_provider_cannot_switch_a_saved_team(self):
+        self.env.update(TT_AGY_BIN="/no-such-agy", TT_CODEX_BIN="/no-such-codex")
+        demo = self.call("demo", "--batch")
+        run = re.search(r"Run ID  ([0-9a-f]+)", demo)[1]
+        direct = self.invoke("--backend", "agy", "resume", run, "--batch")
+        self.assertIn("differs from this saved team", direct.stderr)
+        prompted = self.invoke(stdin="/backend agy /resume\n")
+        self.assertIn("No agy runs", prompted.stderr)
+        before = self.call("list")
+        conflict = self.invoke("--backend", "codex", "start", "--backend", "agy", "Synthetic")
+        self.assertIn("Choose a single backend", conflict.stderr)
+        self.assertEqual(before, self.call("list"))
+
+    def test_report_and_slash_report_preserve_saved_team(self):
+        self.call("demo", "--batch")
+        before = self.call("status", "--json")
+        report = self.call("report")
+        self.assertIn("Open decision Q1", report)
+        run = json.loads(before)["id"]
+        self.assertIn(report.rstrip(), self.call("resume", run, "--interactive", stdin="/report\n/quit\n"))
+        self.assertEqual(self.call("status", "--json"), before)
+
     def test_damaged_run_is_reported_and_other_workflows_can_progress(self):
         damaged = Path(self.env["TT_WORKFLOW_HOME"]) / "cafebeef1234"
         damaged.mkdir(parents=True)

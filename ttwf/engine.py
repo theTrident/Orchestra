@@ -3,6 +3,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
+from .antigravity import Antigravity
 from .backend import Codex
 from .coordination import commit_jobs, delivery_input, find_task
 from .demo import Demo, seating_goal, seating_guests
@@ -120,7 +121,13 @@ class Runner:
                 self.event("retry", "Retrying unconfirmed turns and reusing completed deliveries")
             if self.default_backend:
                 try:
-                    self.backend = Demo() if state["backend"] == "demo" else Codex(driver_fd=driver_lock.fileno())
+                    if state["backend"] == "demo":
+                        self.backend = Demo()
+                    else:
+                        provider = {"codex": Codex, "agy": Antigravity}.get(state["backend"])
+                        if provider is None:
+                            raise WorkflowError(f"Unknown backend for this saved team: {state['backend']}")
+                        self.backend = provider(driver_fd=driver_lock.fileno())
                 except WorkflowError as exc:
                     state["error"] = str(exc)
                     self.event("error", str(exc))
@@ -176,12 +183,17 @@ class Runner:
                 if owner.get("thread") and owner["thread"] != value:
                     raise WorkflowError(f"The thread ID changed for {actor}")
                 if not owner.get("thread"):
+                    members = [self.state["lead"], *self.state["workers"].values()]
+                    if any(member is not owner and member.get("thread") == value for member in members):
+                        raise WorkflowError(f"The provider returned another team member's session for {actor}")
                     owner["thread"] = value
                     self.event("thread", f"Started a session for {actor}", actor=actor, thread=value)
             elif kind == "activity":
                 if task_id is not None:
                     self.store.trace(self.state["id"], actor, dict(at=now(), task=task_id, text=value))
-            else:
+            elif kind == "permission":
+                self.event(kind, f"{actor}: {value}", actor=actor, task=task_id)
+            elif kind == "subagent":
                 self.event("subagent", f"{actor} used a native subagent tool", actor=actor, task=task_id, detail=value)
 
     def _messages(self):

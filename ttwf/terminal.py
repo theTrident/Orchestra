@@ -127,7 +127,8 @@ class Terminal:
 
     def welcome(self):
         self.heading("codex-work", Path.cwd().name or "/")
-        self.hints("/demo  Practice", "/resume  Continue", "/solo  Lead only", "/workers N  Team size", "/quit  Exit")
+        self.hints("/demo  Practice", "/resume  Continue", "/backend agy  Antigravity",
+                   "/solo  Lead only", "/workers N  Team size", "/quit  Exit")
 
     def prompt(self, label, *, highlight=False):
         return self.ink(label, "1;7" if highlight else "1") + self.ink(" " + self.arrow + " ", "1;36")
@@ -286,7 +287,7 @@ class Terminal:
                 self.row(label, event["text"], "36")
             elif kind == "prior_conclusion":
                 self.conclusion(event["text"])
-            elif kind in ("retry", "error"):
+            elif kind in ("retry", "error", "permission"):
                 self.row(kind.capitalize(), event["text"], "1;31" if kind == "error" else "33")
             if kind in ("ask", "finish", "error", "interrupted"):
                 self.phase = ""

@@ -1,6 +1,6 @@
 # codex-work
 
-Give a task to one lead Codex session. The lead can complete it directly or assign independent work to persistent workers. It routes results between sessions and asks you to decide unresolved questions. A worker can use native subagents for independent work or an explicit verification request. When a task finishes, the same team can take the next assignment.
+Give a task to a lead session in Codex or Google Antigravity CLI. The lead can complete it directly or assign independent work to persistent workers. It routes results between sessions and asks you to decide unresolved questions. A worker can use native subagents for independent work or an explicit verification request. When a task finishes, the same team can take the next assignment.
 
 ## Get started
 
@@ -14,21 +14,30 @@ cd codex-work
 
 The installer links the checkout to `~/.local/bin/codex-work`. Keep the checkout in place. If the command directory is missing from your Bash or Zsh path, the installer adds it for new terminals. You can also run `./codex-work` directly from the checkout.
 
-In the directory where you want the workers to work, run the following command and describe your task at the prompt. Real tasks use the Codex account signed in on that machine.
+In the directory where you want the workers to work, run the following command and describe your task at the prompt. New teams use the local Codex sign-in by default.
 
 ```bash
 codex-work
 ```
 
+For a Gemini team, sign in to Google Antigravity CLI (`agy`) on the same machine, then run:
+
+```bash
+codex-work --backend agy
+```
+
+You can also type `/backend agy` at the first prompt, or use `codex-work start --backend agy --workers 2 --batch 'YOUR TASK'`. Each team keeps its provider. `codex-work resume` reopens the lead and workers on that provider, including Codex teams saved by the first version.
+
 At **Lead**, type an update even while workers are running. `Saved` confirms receipt, and `Review` and `Adjusted` show the lead handling it. Under **Team activity**, `Working` names the worker and its inputs, and `Received` marks a delivery. Under **Your decision**, enter an option number or answer in your own words. After **Lead conclusion**, type another task for the same team.
 
-The lead chooses how much help it needs by default. For a short walkthrough it can read the checkout and answer in the same turn. To keep an entire run on one Codex thread, use `codex-work --solo` or enter `/solo` at the initial prompt. Solo runs support decisions, follow-ups, and resume. To choose a fixed team, use `codex-work --workers 3` or enter `/workers 3`. The first dispatch names that many workers in addition to the lead. Dependencies determine which can work concurrently.
+The lead chooses how much help it needs by default. For a short walkthrough it can read the checkout and answer in the same turn. For strict solo execution on Codex, use `codex-work --solo` or enter `/solo` at the initial prompt. Solo runs support decisions, follow-ups, and resume. To choose a fixed team, use `codex-work --workers 3` or enter `/workers 3`. The first dispatch names that many workers in addition to the lead. Dependencies determine which can work concurrently.
 
 | While the team works | Effect |
 | --- | --- |
 | Type an instruction and press Enter | The lead reviews it while current workers can continue. A worker checks new constraints before its revised delivery. |
 | `/next TASK` | Save a separate assignment for the same team. Queued assignments start in order after the current conclusion and any required decisions. |
 | `/after tests build` | Make the tests worker use the build worker's delivery. Worker names and task IDs both work. |
+| `/report` | Read the saved handoff, including checkpoints, evidence, decisions, and revised deliveries. |
 | `/workers` or `/status` | Read progress directly in the main window. Status includes saved checkpoints, pending inputs, and the queue count. |
 | `/worker build` or `/worker T1` | Open a live, read-only tmux window for that worker. Reopening it selects the same window. Press `q` to close it, or use the tmux prefix followed by `l` to switch back. |
 
@@ -39,6 +48,7 @@ In a split tmux pane, prompts wrap to the available width and short windows use 
 | To | Run |
 | --- | --- |
 | Practice with a fictional task offline | `codex-work demo` |
+| Export the saved handoff as Markdown | `codex-work report > handoff.md` |
 | Check progress from another pane in the same directory | `codex-work status` |
 | Answer a pending decision or give a saved team its next task | `codex-work resume` |
 
@@ -57,11 +67,11 @@ codex-work start 'Review the sample in this directory and report your findings' 
   --workspace /path/to/sample --sandbox read-only
 ```
 
-All sessions use the directory specified by `--workspace`. It defaults to the directory where you start the launcher. The launcher inherits the Codex sandbox configuration. Pass `--sandbox workspace-write` for a task that needs to modify the workspace. The runner looks for `codex` on `PATH`. You can set `TT_CODEX_BIN` to a specific executable. Sign-in and workspace access belong to the machine running the launcher.
+All sessions use the directory specified by `--workspace`. It defaults to the directory where you start the launcher. With Codex, the launcher inherits the Codex sandbox configuration. Pass `--sandbox workspace-write` for a task that needs to modify the workspace. The runner looks for `codex` on `PATH`. You can set `TT_CODEX_BIN` to a specific executable. Sign-in and workspace access belong to the machine running the launcher.
 
-Each run creates one lead session. Each worker name maps to a Codex thread ID. Automatic teams can run four workers concurrently. A job can depend on a sibling from the first dispatch or gain a dependency during execution. It receives the full upstream delivery. A completed delivery stays in the history when a revised check is needed.
+Each run creates one lead session. Each worker name maps to a Codex thread ID or an Antigravity conversation ID. Automatic teams can run four workers concurrently. A job can depend on a sibling from the first dispatch or gain a dependency during execution. It receives the full upstream delivery. A completed delivery stays in the history when a revised check is needed.
 
-Each worker delivers when its own assigned checks pass. The lead gathers the team's results. A worker that discovers a dependency mid-task can save its progress and request a named worker's delivery. The scheduler forwards the recorded result as an input as soon as it is available. A question that needs fresh analysis or partial findings goes to the peer's own thread and resumes the requester with its reply. A running Codex command finishes its current turn before it picks up an update.
+Each worker delivers when its own assigned checks pass. The lead gathers the team's results. A worker that discovers a dependency mid-task can save its progress and request a named worker's delivery. The scheduler forwards the recorded result as an input as soon as it is available. A question that needs fresh analysis or partial findings goes to the peer's own thread and resumes the requester with its reply. A running worker finishes its current turn before it picks up an update.
 
 One tmux pane can drive the whole team. For a separate read-only view, open a second pane in the same directory and run `codex-work status`. It shows the session IDs, which jobs supplied each delivery, and any pending decision. Use `codex-work status --json` for the full worker instructions, evidence, and event history. Detach from tmux to leave a running driver active. Once the task is complete, the saved team can be reopened in a different terminal.
 
@@ -151,8 +161,12 @@ python3 tests/engineering_cases.py telemetry --check --root /path/to/telemetry-r
 - The [scheduler](ttwf/engine.py) manages dependencies, concurrent execution, and recovery.
 - The [Codex adapter](ttwf/backend.py) starts threads with `codex exec --json`, continues them with `exec resume`, and checks that each turn completed.
 
-## Version 2 roadmap
+## Antigravity and saved handoffs
 
-Version 2 will add Google Antigravity CLI (`agy`) as the Gemini execution backend. The everyday commands will stay `codex-work`, `codex-work status`, and `codex-work resume`. Each saved team will record its backend so its lead and workers can reopen the correct provider's conversations.
+The Antigravity adapter uses the installed `agy` binary, or the executable selected by `TT_AGY_BIN`. It passes the turn schema to headless mode, records the conversation ID on startup, and resumes that exact ID for each subsequent turn. Worker views show tool activity and native child conversation IDs when the CLI reports them. An interrupted or failed turn can be retried with `codex-work resume --retry`. [Google Antigravity headless interface](https://antigravity.google/docs/cli/headless/)
 
-The adapter will map Antigravity's structured results, conversation IDs, child-agent events, and terminal errors into the workflow's existing job and handoff records. It will use Antigravity's own sandbox and permission controls. The acceptance exercise will give a Gemini team two synthetic assignments across separate terminal processes and verify an operator decision, a worker-to-worker handoff, and a native child session. [Google Antigravity headless interface](https://antigravity.google/docs/cli/headless/)
+The adapter requests the native Antigravity terminal sandbox and honors its permission settings. Antigravity CLI 1.5.22 has no equivalent guarantee for the two explicit Codex `--sandbox` levels or the strict no-subagent `--solo` switch. For an Antigravity team, omit these options. Automatic mode lets the lead finish a small assignment itself. `--workers 1` requests one named worker in addition to the lead. [Antigravity CLI permissions](https://antigravity.google/docs/cli-permissions)
+
+To verify the backend on a signed-in machine, run `python3 tests/test_agy_workflow.py --live`. A fictional shipping team checks an order with a native child, sends a count to the packing worker, asks the operator for a carton size, and reuses its sessions after a late delivery. The ordinary offline test suite exercises the same workflow and a provider outage using a local fixture.
+
+The handoff report draws on a file-based coordination workflow that separates assignments, worker reports and operator decisions. `codex-work report [RUN_ID]` generates one Markdown document from the saved state. It links task IDs to their inputs and replacements, preserves the evidence from earlier deliveries, and puts the latest assignment first. It works on first-version runs and during active work. For parallel edits the lead asks workers to own distinct components and name the checks behind their deliveries.

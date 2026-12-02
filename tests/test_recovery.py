@@ -30,6 +30,21 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.drive(), done)
         self.assertIn("Teal", done["result"])
 
+    def test_a_new_worker_cannot_adopt_the_leads_session(self):
+        class DuplicateSession(Demo):
+            def turn(self, role, thread, context, notify):
+                notify("thread", "reused-id")
+                if role == "lead":
+                    return action("delegate", "Verify the total", [job("count", "Count three trays")])
+                return result("Incorrectly accepted")
+
+        backend = DuplicateSession()
+        with self.assertRaisesRegex(WorkflowError, "another team member"):
+            Runner(self.store, backend=backend).drive(self.run)
+        saved = self.store.read(self.run)
+        self.assertIsNone(saved["workers"]["count"]["thread"])
+        self.assertEqual(saved["tasks"][0]["status"], "error")
+
     def test_saved_option_and_worker_labels_survive_a_language_change(self):
         saved = self.drive()
         analyst = saved["tasks"][2]["worker"]

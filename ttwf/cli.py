@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from textwrap import shorten
 
+from .antigravity import validate_agy_options
 from .demo import GOAL, seating_goal
 from .engine import Runner
 from .store import Store, WorkflowError
@@ -12,6 +13,13 @@ from .terminal import Terminal
 from .watch import inspect_worker, inspection
 
 PHASE = {"lead": "Lead working", "workers": "Workers running", "waiting": "Awaiting your decision", "done": "Completed"}
+
+def backend_name(value):
+    if value in ("agy", "antigravity", "gemini"):
+        return "agy"
+    if value == "codex":
+        return value
+    raise argparse.ArgumentTypeError("Choose codex or agy (Google Antigravity CLI)")
 
 def worker_count(value):
     try:
@@ -26,18 +34,21 @@ def worker_count(value):
 def team_options(command, dest):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--workers", type=worker_count, dest=dest, metavar="N", help="Use this many named workers")
-    group.add_argument("--solo", dest=dest, action="store_const", const=0, help="Use only the lead Codex session")
+    group.add_argument("--solo", dest=dest, action="store_const", const=0, help="Use only the lead session")
 
 
 def parser():
     p = argparse.ArgumentParser(prog="codex-work", description="Run codex-work in your project and describe a task to the lead.")
     team_options(p, "prompt_workers")
     sub = p.add_subparsers(dest="cmd")
-    start = sub.add_parser("start", help="Start a workflow with real Codex sessions")
+    start = sub.add_parser("start", help="Start a workflow with real provider sessions")
+    for command, dest in ((p, "prompt_backend"), (start, "backend")):
+        command.add_argument("--backend", type=backend_name, dest=dest, metavar="{codex,agy}",
+                             help="Provider for a new team (default: codex)")
     start.add_argument("goal", help="Task for the lead session")
     team_options(start, "workers")
     start.add_argument("--workspace", default=".", help="Working directory shared by the sessions")
-    start.add_argument("--sandbox", choices=["read-only", "workspace-write"], help="Sandbox mode (default: use the Codex configuration)")
+    start.add_argument("--sandbox", choices=["read-only", "workspace-write"], help="Codex sandbox level (agy uses its own terminal sandbox)")
     demo = sub.add_parser("demo", help="Try the offline demo or a live engineering exercise")
     demo.add_argument("case", nargs="?", choices=("dma", "telemetry"), help="Engineering exercise using a signed-in Codex")
     cont = sub.add_parser("resume", help="Continue a run or return to its open question")
@@ -61,6 +72,8 @@ def parser():
     status = sub.add_parser("status", help="Show sessions, deliveries, and open questions")
     status.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
     status.add_argument("--json", action="store_true", help="Print the full state and event history as JSON")
+    handoff = sub.add_parser("report", help="Print a Markdown handoff from the saved run")
+    handoff.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
     worker = sub.add_parser("worker", help="Inspect one worker by name or task ID")
     worker.add_argument("name")
     worker.add_argument("--run", help="Run ID (defaults to this workspace)")
@@ -125,9 +138,10 @@ def last_update(state):
     return state.get("updated") or state["created"]
 
 
-def workspace_runs(store, include_history):
+def workspace_runs(store, include_history, provider=None):
     here = str(Path.cwd())
-    runs = [s for s in store.runs(on_error=lambda exc: print(exc, file=sys.stderr)) if s["workspace"] == here]
+    runs = [s for s in store.runs(on_error=lambda exc: print(exc, file=sys.stderr))
+            if s["workspace"] == here and (provider is None or s["backend"] == provider)]
     runs.sort(key=lambda s: (s["phase"] != "done", last_update(s)), reverse=True)
     if include_history:
         return runs
@@ -139,13 +153,15 @@ def workspace_runs(store, include_history):
     return [s for s in runs if last_update(s) == latest]
 
 
-def select_run(store, args, interactive, terminal=None):
+def select_run(store, args, interactive, terminal=None, provider=None):
     if args.run:
+        if provider and store.read(args.run)["backend"] != provider:
+            raise WorkflowError("The requested backend differs from this saved team. Resume without --backend to use its provider.")
         return args.run
-    runs = workspace_runs(store, include_history=args.cmd == "resume" and interactive)
+    runs = workspace_runs(store, include_history=args.cmd == "resume" and interactive, provider=provider)
     human_status = args.cmd == "status" and not args.json
     if not runs:
-        message = "No runs in this workspace. Start a task with codex-work."
+        message = f"No {provider} runs in this workspace." if provider else "No runs in this workspace. Start a task with codex-work."
         if human_status:
             print(message)
             return None
@@ -153,7 +169,7 @@ def select_run(store, args, interactive, terminal=None):
     if len(runs) == 1:
         return runs[0]["id"]
     choices = {str(i): state for i, state in enumerate(runs, 1)}
-    rows = "\n".join(f"  {number}. {s['id']}  {last_update(s)}  {progress(s)}  {shorten(s['goals'][-1], width=88)}"
+    rows = "\n".join(f"  {number}. {s['id']}  {s['backend']}  {last_update(s)}  {progress(s)}  {shorten(s['goals'][-1], width=88)}"
                      for number, s in choices.items())
     if human_status:
         if terminal:
@@ -257,7 +273,7 @@ def report_interactive(event):
         line = f"{event['actor']} sent {event['task']} to the lead."
     elif kind == "delegate":
         line = shorten(event["text"], width=100)
-    elif kind in {"lead", "subagent", "retry", "error"}:
+    elif kind in {"lead", "subagent", "retry", "error", "permission"}:
         line = event["text"]
     else:
         return
@@ -268,22 +284,37 @@ def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
     requested = args.prompt_workers
+    provider = args.prompt_backend
     run_id = None
     terminal = Terminal.current()
     prompted = args.cmd is None
     try:
+        start_backend = getattr(args, "backend", None)
+        if start_backend and provider and start_backend != provider:
+            raise WorkflowError("Choose a single backend for this run.")
+        provider = start_backend or provider
         if prompted:
             if terminal:
                 terminal.welcome()
                 prompt = terminal.prompt("Task for the lead")
             else:
-                prompt = "Task for the lead (/demo to practice, /resume to continue, /solo for lead only, /quit to exit)> "
+                prompt = "Task for the lead (/demo, /resume, /backend agy, /solo, /quit)> "
             text = read_line(prompt)
             while text:
                 selection, _, remainder = text.partition(" ")
-                if selection not in ("/solo", "/workers"):
+                if selection not in ("/solo", "/workers", "/backend"):
                     break
-                if selection == "/solo":
+                if selection == "/backend":
+                    name, _, remainder = remainder.strip().partition(" ")
+                    try:
+                        provider = backend_name(name)
+                    except argparse.ArgumentTypeError as exc:
+                        print(exc)
+                        text = read_line(prompt)
+                        continue
+                    else:
+                        print(f"Backend set to {provider}.")
+                elif selection == "/solo":
                     requested = 0
                     print("Using the lead session only.")
                 else:
@@ -301,6 +332,8 @@ def main(argv=None):
                 return 0
             command = [text[1:], "--interactive"] if text in {"/demo", "/resume"} else ["start", "--interactive", "--", text]
             args = p.parse_args(command)
+        if provider and args.cmd not in ("start", "resume"):
+            raise WorkflowError("Use --backend to start a team or select one to resume.")
         interactive = getattr(args, "interactive", None)
         if interactive is None:
             interactive = sys.stdin.isatty()
@@ -321,10 +354,14 @@ def main(argv=None):
                 for state in runs:
                     print(f"{state['id']}  {PHASE[state['phase']]}  {state['backend']}  {state['goals'][-1]}")
             return 0
-        if args.cmd in {"resume", "status", "worker"}:
-            run_id = select_run(store, args, interactive, terminal)
+        if args.cmd in {"resume", "status", "worker", "report"}:
+            run_id = select_run(store, args, interactive, terminal, provider)
             if run_id is None:
                 return 0
+        if args.cmd == "report":
+            from .handoff import handoff_report
+            print(handoff_report(store.read(run_id)))
+            return 0
         if args.cmd == "worker":
             inspect_worker(store, run_id, args.name, args.watch)
             return 0
@@ -344,8 +381,10 @@ def main(argv=None):
                 raise WorkflowError("Choose a single team size or solo mode for this run.")
             if size is None:
                 size = requested
+            if not demo and provider == "agy":
+                validate_agy_options(args.sandbox, size)
             run_id = store.create(GOAL if demo else args.goal, "." if demo else args.workspace,
-                                  "demo" if demo else "codex", None if demo else args.sandbox,
+                                  "demo" if demo else provider or "codex", None if demo else args.sandbox,
                                   None if demo else size)
         elif args.cmd in {"answer", "followup"}:
             run_id = args.run

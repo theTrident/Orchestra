@@ -65,12 +65,16 @@ def inspection(store, run_id, text, active):
     command, _, arg = text.partition(" ")
     if command == "/help":
         return ("Type a message to the lead while it works. /next TASK queues work. /after WORKER SOURCE adds a dependency. "
-                "/workers lists the team. /worker NAME opens its view. /status shows progress. /lead TEXT adds context at a decision.")
+                "/workers lists the team. /worker NAME opens its view. /status shows progress. /report shows the handoff. "
+                "/lead TEXT adds context at a decision.")
     if active and command == "/quit":
         return "Detach tmux to leave the team running. Ctrl-C interrupts the current turn."
-    if command not in ("/workers", "/worker", "/status"):
+    if command not in ("/workers", "/worker", "/status", "/report"):
         return None
     state = store.read(run_id)
+    if command == "/report":
+        from .handoff import handoff_report
+        return handoff_report(state)
     if command == "/worker":
         if not arg.strip():
             raise WorkflowError("Use /worker NAME or /worker T1.")
@@ -140,7 +144,7 @@ def inspect_worker(store, run_id, selector, watch=False):
     if watch:
         print("Live view. Press q to close. Use tmux last-window to return to the lead.", flush=True)
     print(plain(worker_view(state, selector)), flush=True)
-    history = [e for e in state["events"] if e.get("actor") == name and e["kind"] in ("thread", "subagent")]
+    history = [e for e in state["events"] if e.get("actor") == name and e["kind"] in ("thread", "subagent", "permission")]
     for event in history[-6:]:
         print(event_line(event), flush=True)
     path = store.trace_path(run_id, name)

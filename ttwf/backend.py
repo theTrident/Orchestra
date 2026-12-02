@@ -1,4 +1,4 @@
-"""Codex exec adapter. Each actor owns a persistent Codex thread."""
+"""CLI turn lifecycle shared by the providers, and the Codex exec adapter."""
 import json
 import os
 import shutil
@@ -52,10 +52,10 @@ def signal_group(process, signum):
         pass
 
 
-class Codex:
-    def __init__(self, driver_fd=None):
+class CLIBackend:
+    def __init__(self, executable, driver_fd=None):
         self.driver_fd = driver_fd
-        self.executable = codex_bin()
+        self.executable = os.path.abspath(executable)
         self.children = set()
         self.guard = threading.Lock()
         self.stopping = False
@@ -80,17 +80,7 @@ class Codex:
         with tempfile.TemporaryDirectory(prefix="ttwf-schema-") as temp, tempfile.TemporaryFile() as errors:
             path = Path(temp) / "reply.json"
             path.write_text(json.dumps(schema), encoding="utf-8")
-            cmd = [self.executable, "exec"]
-            if thread:
-                cmd.append("resume")
-            cmd += ["--json", "--skip-git-repo-check", "--output-schema", str(path)]
-            if context.get("team_size") == 0:
-                cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
-            if context.get("sandbox"):
-                cmd.extend(["-c", "sandbox_mode=" + json.dumps(context["sandbox"])])
-            if thread:
-                cmd.append(thread)
-            cmd.append("-")
+            cmd = self._command(thread, context, path)
             if self.driver_fd is not None:
                 cmd = [sys.executable, "-I", "-B", str(Path(__file__).with_name("lease_exec.py")), *cmd]
             with self.guard:
@@ -118,6 +108,25 @@ class Codex:
                 process.stdout.close()
                 with self.guard:
                     self.children.discard(process)
+
+
+class Codex(CLIBackend):
+    def __init__(self, driver_fd=None):
+        super().__init__(codex_bin(), driver_fd)
+
+    def _command(self, thread, context, path):
+        cmd = [self.executable, "exec"]
+        if thread:
+            cmd.append("resume")
+        cmd += ["--json", "--skip-git-repo-check", "--output-schema", str(path)]
+        if context.get("team_size") == 0:
+            cmd.extend(["-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false"])
+        if context.get("sandbox"):
+            cmd.extend(["-c", "sandbox_mode=" + json.dumps(context["sandbox"])])
+        if thread:
+            cmd.append(thread)
+        cmd.append("-")
+        return cmd
 
     @staticmethod
     def _read(process, prompt, thread, notify, errors):
