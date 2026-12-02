@@ -7,6 +7,7 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from itertools import chain
 from pathlib import Path
 
 
@@ -45,14 +46,18 @@ class Store:
         default = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "tt-workflow"
         self.root = Path(root or os.environ.get("TT_WORKFLOW_HOME") or default).expanduser().resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Version 1 opens every run in the root as Codex or demo.
+        self.agy_runs = self.root / "antigravity"
 
     def directory(self, run_id):
         if not re.fullmatch(r"[a-f0-9]{12}", run_id):
             raise WorkflowError("Invalid run ID")
-        path = self.root / run_id
-        if not path.is_dir():
+        matches = [root / run_id for root in (self.root, self.agy_runs) if (root / run_id).is_dir()]
+        if not matches:
             raise WorkflowError(f"Run {run_id} was not found")
-        return path
+        if len(matches) > 1:
+            raise WorkflowError(f"Run {run_id} occurs in both storage directories")
+        return matches[0]
 
     def create(self, goal, workspace, backend, sandbox=None, team_size=None):
         workspace = Path(workspace).expanduser().resolve()
@@ -63,7 +68,12 @@ class Store:
         if team_size is not None and (type(team_size) is not int or team_size < 0):
             raise WorkflowError("Choose solo mode or a positive number of workers")
         run_id = uuid.uuid4().hex[:12]
-        (self.root / run_id).mkdir(mode=0o700)
+        parent = self.agy_runs if backend == "agy" else self.root
+        if parent == self.agy_runs:
+            parent.mkdir(mode=0o700, exist_ok=True)
+        if any((root / run_id).exists() for root in (self.root, self.agy_runs)):
+            raise WorkflowError("The generated run ID already exists. Start the task again.")
+        (parent / run_id).mkdir(mode=0o700)
         state = dict(id=run_id, backend=backend, workspace=str(workspace), sandbox=sandbox,
                      created=now(), updated=now(), goals=[goal.strip()], phase="lead",
                      lead={"thread": None, "status": "ready"}, workers={}, tasks=[],
@@ -103,7 +113,7 @@ class Store:
 
     def runs(self, on_error=None):
         records = []
-        for path in self.root.glob("*/state.json"):
+        for path in chain(self.root.glob("*/state.json"), self.agy_runs.glob("*/state.json")):
             try:
                 records.append(self.read(path.parent.name))
             except WorkflowError as exc:

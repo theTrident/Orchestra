@@ -26,7 +26,7 @@ For a Gemini team, sign in to Google Antigravity CLI (`agy`) on the same machine
 codex-work --backend agy
 ```
 
-You can also type `/backend agy` at the first prompt, or use `codex-work start --backend agy --workers 2 --batch 'YOUR TASK'`. Each team keeps its provider. `codex-work resume` reopens the lead and workers on that provider, including Codex teams saved by the first version.
+You can also type `/backend agy` at the first prompt, or use `codex-work start --backend agy --workers 2 --batch 'YOUR TASK'`. Each team keeps its provider. New Antigravity runs live under the state directory's `antigravity/` subdirectory so a first-version launcher only discovers Codex and demo teams. `codex-work resume` reopens the lead and workers on that provider, including Codex teams saved by the first version.
 
 At **Lead**, type an update even while workers are running. `Saved` confirms receipt, and `Review` and `Adjusted` show the lead handling it. Under **Team activity**, `Working` names the worker and its inputs, and `Received` marks a delivery. Under **Your decision**, enter an option number or answer in your own words. After **Lead conclusion**, type another task for the same team.
 

@@ -30,6 +30,17 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.drive(), done)
         self.assertIn("Teal", done["result"])
 
+    def test_version_one_can_only_discover_its_own_providers(self):
+        agy = self.store.create("Count a fictional shipment", self.temp.name, "agy")
+        codex = self.store.create("Check the count", self.temp.name, "codex")
+        legacy_ids = {p.parent.name for p in self.store.root.glob("*/state.json")}
+        self.assertEqual(legacy_ids, {self.run, codex})
+        self.assertEqual({s["id"] for s in self.store.runs()}, legacy_ids | {agy})
+        self.assertEqual(self.store.read(agy)["backend"], "agy")
+        # Early v2 checkouts wrote agy runs alongside the original snapshots.
+        self.store.directory(agy).rename(self.store.root / agy)
+        self.assertEqual(self.store.read(agy)["backend"], "agy")
+
     def test_a_new_worker_cannot_adopt_the_leads_session(self):
         class DuplicateSession(Demo):
             def turn(self, role, thread, context, notify):
