@@ -14,7 +14,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / "codex-work"
+CLI = ROOT / "orchestra"
 GOAL = (
     "Synthetic shipping exercise. Use only the numbers in this prompt. Have a worker named count "
     "total 3 trays of 11 items and 2 trays of 7 items. Count must call one native subagent to "
@@ -35,22 +35,22 @@ class AntigravityWorkflow(unittest.TestCase):
 
     def setUp(self):
         if self.live:
-            root = Path(tempfile.mkdtemp(prefix="codex-work-shipping-"))
+            root = Path(tempfile.mkdtemp(prefix="orchestra-shipping-"))
             print(f"Live scenario directory {root}", flush=True)
         else:
-            temp = tempfile.TemporaryDirectory(prefix="codex-work-shipping-")
+            temp = tempfile.TemporaryDirectory(prefix="orchestra-shipping-")
             self.addCleanup(temp.cleanup)
             root = Path(temp.name)
         self.work = root / "workspace"
         self.work.mkdir()
-        self.env = dict(os.environ, TT_WORKFLOW_HOME=str(root / "runs"), TT_CODEX_BIN=str(root / "no-codex"))
+        self.env = dict(os.environ, ORCHESTRA_HOME=str(root / "runs"), ORCHESTRA_CODEX_BIN=str(root / "no-codex"))
         if not self.live:
             self.fixture = root / "fixture"
             self.fixture.mkdir()
             binary = root / "agy"
             shutil.copyfile(ROOT / "tests/fixtures/agy_shipping.py", binary)
             binary.chmod(0o700)
-            self.env.update(TT_AGY_BIN=str(binary), SHIPPING_FIXTURE_STATE=str(self.fixture))
+            self.env.update(ORCHESTRA_AGY_BIN=str(binary), SHIPPING_FIXTURE_STATE=str(self.fixture))
 
     def cli(self, *args, succeeds=True):
         with subprocess.Popen([str(CLI), *args], cwd=self.work, env=self.env, text=True,

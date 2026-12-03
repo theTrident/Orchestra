@@ -6,12 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from pathlib import Path
 
-from ttwf.coordination import commit_jobs
-from ttwf.demo import action, job, result
-from ttwf.engine import Runner
-from ttwf.protocol import validate_lead
-from ttwf.store import Store, WorkflowError
-from ttwf.watch import worker_view
+from orchestra_core.coordination import commit_jobs
+from orchestra_core.demo import action, job, result
+from orchestra_core.engine import Runner
+from orchestra_core.protocol import validate_lead
+from orchestra_core.store import Store, WorkflowError
+from orchestra_core.watch import worker_view
 
 
 class Model:

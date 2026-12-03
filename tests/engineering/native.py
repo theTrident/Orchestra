@@ -30,7 +30,7 @@ def collect(executable, parent):
         raise RuntimeError(f"Codex closed before replying to {method}")
 
     try:
-        request("initialize", {"clientInfo": {"name": "ttwf-acceptance", "version": "1"},
+        request("initialize", {"clientInfo": {"name": "orchestra-acceptance", "version": "1"},
                                "capabilities": {"experimentalApi": True}})
         send({"method": "initialized"})
         children = {}

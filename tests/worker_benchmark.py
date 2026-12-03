@@ -15,10 +15,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fixtures.workflow_shard import receipt
-from ttwf.backend import Codex
-from ttwf.demo import action, job, result
-from ttwf.engine import Runner
-from ttwf.store import Store
+from orchestra_core.backend import Codex
+from orchestra_core.demo import action, job, result
+from orchestra_core.engine import Runner
+from orchestra_core.store import Store
 
 CASES = {"short": (2, 2), "balanced": (48, 48), "long-tail": (80, 4), "busy-source": (4, 80)}
 COMMANDS = {"solo": "serial", "local-parallel": "parallel", "independent": "serial", "handoff": "left",
@@ -31,7 +31,7 @@ GOAL = ("Deliver the left and right regression receipts. Each worker must work w
 
 def prepare(work, sizes, seed):
     work.mkdir(parents=True)
-    shutil.copytree(ROOT / "ttwf", work / "ttwf", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(ROOT / "orchestra_core", work / "orchestra_core", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copyfile(ROOT / "tests/test_virtual.py", work / "test_virtual.py")
     shutil.copyfile(ROOT / "tests/fixtures/workflow_shard.py", work / "shard.py")
     rng = random.Random(seed)
@@ -126,7 +126,7 @@ class Trial:
         run_id = store.create(GOAL, location / "work", "codex", "workspace-write", len(self.jobs))
         start = time.perf_counter()
         # Keep the production lock, scheduler, worker adapter and session resumption. Hold lead planning constant.
-        with patch("ttwf.engine.Codex", self.attach):
+        with patch("orchestra_core.engine.Codex", self.attach):
             state = Runner(store, self.report).drive(run_id)
         complete = time.perf_counter()
         audit = next(t for t in state["tasks"] if t["worker"] == "audit")
@@ -174,7 +174,7 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1 or any(len(items) != len(set(items)) for items in (args.cases, args.modes)):
         parser.error("Use a positive repetition count and distinct modes and cases")
-    folder = (args.out or Path(tempfile.mkdtemp(prefix="codex-work-benchmark-"))).resolve()
+    folder = (args.out or Path(tempfile.mkdtemp(prefix="orchestra-benchmark-"))).resolve()
     folder.mkdir(parents=True, exist_ok=True)
     print("Results", folder, flush=True)
     failed = 0

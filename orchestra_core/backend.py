@@ -14,27 +14,29 @@ from .protocol import LEAD, WORKER
 from .store import WorkflowError
 
 ROOT = Path(__file__).resolve().parents[1]
-LEAD_SKILL = ROOT / ".agents/skills/tt-workflow/SKILL.md"
+LEAD_SKILL = ROOT / ".agents/skills/orchestra/SKILL.md"
 WORKER_ROLE = """You own the task in instruction and its constraints. The goals describe the team's purpose. The lead collects the team's evidence and enforces team-wide completion conditions. Return done as soon as your own deliverable is verified, even when other workers or suites are still running.
+Honor declared read/write resources. For each assigned acceptance criterion, return one checks entry using its exact criterion label, outcome pass, fail or not_run, and the actual command or method and observed result. On a recheck, run the required checks afresh. If using an earlier peer finding, obtain the current source through use_delivery or ask_peer. Report missing checks as not_run. Use [] when no checks are assigned.
 Use the upstream evidence in inputs and your existing thread. Complete related local steps in the same turn. Run independent commands concurrently when they can safely share resources. Use a checkpoint only for a useful partial handoff that warrants another turn. Put confirmed findings in evidence so later turns can reuse them.
 If your own deliverable requires another worker's final result, return use_delivery with its name in peer and save your progress in evidence. The scheduler supplies its recorded result in inputs when available. Use ask_peer for a specific question requiring new reasoning or interim findings. Put the question in summary and the worker name in peer. The answer arrives in peer_replies. In a peer_request turn, return done or needs_input with the answer. Use an empty peer for all other outcomes.
 Use native subagents for substantial independent work or verification, and honor an explicit request to use them or work alone. If required delegation is unavailable, return needs_input.
 If a decision is missing, return needs_input with a specific question for the lead. Write all instructions, questions, findings, and generated files in English. Return a response matching the supplied JSON schema."""
 LEAD_FORMAT = """You are the lead session. Return one JSON object matching the supplied schema for each turn.
-For delegate, give each job a stable worker name and an actionable instruction. In inputs use completed task IDs or @worker to depend on a sibling in the same dispatch, even when listed later. Declare genuine prerequisites at the start.
+For delegate, give each job a stable worker name and an actionable instruction. In inputs use completed task IDs or @worker to depend on a sibling in the same dispatch, even when listed later. Declare genuine prerequisites at the start. Put workspace paths for shared files or output directories in resources.read or resources.write. Use @name for a shared device or service. Read access can overlap; declare write access for anything the worker may change. Use empty arrays for unneeded fields.
+For a verifiable engineering task, declare acceptance criteria with short labels, relevant workspace-relative files and answered decision IDs. For artifacts that will be edited, have a verification worker check the resulting files after their writer delivers. Criteria can also check non-code evidence. Simple exploratory jobs may have empty acceptance. Set recheck to an earlier task ID when revalidating its scope, otherwise use an empty string. Resolve evidence_review before finish. Use finish_incomplete to close an assignment when its required checks remain unresolved, explaining what failed.
 With team_size=null, use your own tools for a task one session can complete efficiently. With team_size=0, perform the assignment yourself and return finish or ask. For a positive size, assign exactly that many named workers distinct contributions in the first dispatch. Reuse a worker name to continue its thread. For ask, include the question, options, and recommendation.
-The last item in goals is the current assignment. On a new assignment, reuse the relevant names in workers. The earlier conclusions are in previous_results. Each delivery with a known assignment number identifies the goal that produced it. Pass the needed earlier and current deliveries to the next worker using inputs.
+The last item in goals is the current assignment. On a new assignment, reuse the relevant names in workers. Older assignments and deliveries appear as previews. To read selected records, use action recall, references such as ["T1", "A1"], and empty jobs, options and recommendation. A1 is the first assignment conclusion, T1 a delivery and Q1 an operator decision. The next turn contains the full records in recalled and their current scope warnings in recalled_evidence_review. Use historical observations as dated evidence. To verify a current claim from a historical delivery, declare that delivery as an input or recheck it. For other actions use references=[]. The earlier conclusions are in previous_results. Each delivery with a known assignment number identifies the goal that produced it. Pass the needed earlier and current deliveries to the next worker using inputs.
 Use finish for the conclusion. Use [] for unused arrays and an empty string for unused strings. A task marked done has delivered a response.
 Operator messages apply to the current assignment. When live_review is present, operator_updates contains the new messages to handle. Return adjust. Answer progress questions from the supplied task states, checkpoints and deliveries with jobs=[]. Add a job only for an actual change in instructions, dependencies or assigned work. Reference dependencies by @worker or task ID. Cite revisions in preference to older deliveries. A superseded plan was never dispatched.
 A worker with outcome=needs_input needs guidance. Delegate when the task calls for it. Use English for worker names, actions, questions, reports, and other authored text."""
 
 
 def codex_bin():
-    override = os.environ.get("TT_CODEX_BIN")
+    override = os.environ.get("ORCHESTRA_CODEX_BIN") or os.environ.get("TT_CODEX_BIN")
     if override:
         binary = shutil.which(override)
         if not binary:
-            raise WorkflowError(f"Executable configured in TT_CODEX_BIN was not found: {override}")
+            raise WorkflowError(f"Configured Codex executable was not found: {override}. Check ORCHESTRA_CODEX_BIN.")
         return binary
     binary = shutil.which("codex")
     if binary:
@@ -42,7 +44,7 @@ def codex_bin():
     shared = Path("/tools/codex/0.148.0/codex")
     if os.access(shared, os.X_OK):
         return str(shared)
-    raise WorkflowError("Codex was not found. Set TT_CODEX_BIN or run codex-work demo for the offline example.")
+    raise WorkflowError("Codex was not found. Set ORCHESTRA_CODEX_BIN or run orchestra demo for the offline example.")
 
 
 def signal_group(process, signum):
@@ -76,8 +78,8 @@ class CLIBackend:
     def turn(self, role, thread, context, notify):
         schema = LEAD if role == "lead" else WORKER
         guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
-        prompt = f"tt-workflow role={role}\n" + guide + "\n\nTurn context (JSON)\n" + json.dumps(context, ensure_ascii=False)
-        with tempfile.TemporaryDirectory(prefix="ttwf-schema-") as temp, tempfile.TemporaryFile() as errors:
+        prompt = f"orchestra role={role}\n" + guide + "\n\nTurn context (JSON)\n" + json.dumps(context, ensure_ascii=False)
+        with tempfile.TemporaryDirectory(prefix="orchestra-schema-") as temp, tempfile.TemporaryFile() as errors:
             path = Path(temp) / "reply.json"
             path.write_text(json.dumps(schema), encoding="utf-8")
             cmd = self._command(thread, context, path)

@@ -5,10 +5,10 @@ import threading
 import unittest
 from pathlib import Path
 
-from ttwf.demo import Demo, GOAL, action, job, result
-from ttwf.engine import Runner
-from ttwf.protocol import validate_lead, validate_worker
-from ttwf.store import Store, WorkflowError
+from orchestra_core.demo import Demo, GOAL, action, job, result
+from orchestra_core.engine import Runner
+from orchestra_core.protocol import validate_lead, validate_worker
+from orchestra_core.store import Store, WorkflowError
 
 
 class Recovery(unittest.TestCase):

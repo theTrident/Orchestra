@@ -72,8 +72,8 @@ def workflow_path(state, case, roles, receipt=None):
 
 
 def cli(root, *args):
-    cmd = [str(PROJECT/"codex-work"), *args, "--batch"]
-    env = dict(os.environ, TT_WORKFLOW_HOME=str(root/"state"), PYTHONDONTWRITEBYTECODE="1")
+    cmd = [str(PROJECT/"orchestra"), *args, "--batch"]
+    env = dict(os.environ, ORCHESTRA_HOME=str(root/"state"), PYTHONDONTWRITEBYTECODE="1")
     with (root/"transcript.log").open("a", encoding="utf-8") as log, subprocess.Popen(
             cmd, cwd=root/"workspace", env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
         for line in proc.stdout:
@@ -81,7 +81,7 @@ def cli(root, *args):
             log.flush()
             if line.startswith("Run ID  "):
                 (root/"run-id").write_text(line.split()[-1])
-            if line.startswith(("  [", "Run ID", "codex-work: ")):
+            if line.startswith(("  [", "Run ID", "orchestra: ")):
                 print(line.rstrip()[:380], flush=True)
         if proc.wait():
             raise RuntimeError("Workflow failed. See " + str(root/"transcript.log"))
@@ -140,7 +140,7 @@ def main():
     spec=importlib.import_module("engineering."+args.case)
     if args.check and not args.root:
         p.error("--check requires --root")
-    root=(args.root or Path(tempfile.mkdtemp(prefix="ttwf-eng-"+args.case+"-"))).resolve()
+    root=(args.root or Path(tempfile.mkdtemp(prefix="orchestra-eng-"+args.case+"-"))).resolve()
     choice=args.choice or spec.DEFAULT
     if choice not in spec.CHOICES:
         p.error("Available policies: " + ", ".join(spec.CHOICES))
@@ -173,7 +173,7 @@ def main():
     q=state["questions"][-1]
     if args.case == "dma":
         sys.path.insert(0, str(PROJECT))
-        from ttwf.backend import codex_bin
+        from orchestra_core.backend import codex_bin
         native.capture(root, state["workers"][spec.ROLES[2]]["thread"], codex_bin())
     print(q["text"],*q["options"],q["recommendation"],sep="\n",flush=True)
     report["candidate_before_decision"]=judge(args.case,root,"initial",choice,args.seed)

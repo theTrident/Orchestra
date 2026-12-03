@@ -4,10 +4,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ttwf.demo import GOAL, result
-from ttwf.engine import Runner
-from ttwf.handoff import handoff_report
-from ttwf.store import Store
+from orchestra_core.demo import GOAL, result
+from orchestra_core.engine import Runner
+from orchestra_core.handoff import handoff_report
+from orchestra_core.store import Store
 
 
 class Handoff(unittest.TestCase):

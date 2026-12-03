@@ -6,8 +6,8 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from ttwf.cli import main
-from ttwf.terminal import Terminal, cells, preview
+from orchestra_core.cli import main
+from orchestra_core.terminal import Terminal, cells, preview
 
 
 class Screen(io.StringIO):
@@ -65,12 +65,12 @@ class TerminalLayout(unittest.TestCase):
         work = dict(kind="work", actor="build", task="T1", inputs=[])
         with self.assertRaisesRegex(ValueError, "test exit"):
             with view.working():
-                with patch("ttwf.terminal.time.monotonic", return_value=100):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=100):
                     view.report(work)
-                with patch("ttwf.terminal.time.monotonic", return_value=102):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=102):
                     view.tick(100)
                 self.assertNotIn("00:02", self.screen.getvalue())
-                with patch("ttwf.terminal.time.monotonic", return_value=165):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=165):
                     view.tick(100)
                 self.assertIn("01:05  1 worker active", self.screen.getvalue())
                 view.report(dict(kind="ask", text="Choose an option"))
@@ -78,9 +78,9 @@ class TerminalLayout(unittest.TestCase):
                 before = self.screen.getvalue()
                 view.tick(100)
                 self.assertEqual(self.screen.getvalue(), before)
-                with patch("ttwf.terminal.time.monotonic", return_value=200):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=200):
                     view.report(work)
-                with patch("ttwf.terminal.time.monotonic", return_value=210):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=210):
                     view.tick(200)
                 raise ValueError("test exit")
         self.assertEqual(view.footer_width, 0)
@@ -88,8 +88,8 @@ class TerminalLayout(unittest.TestCase):
 
     def test_batch_and_json_remain_plain_even_in_a_terminal(self):
         view = Terminal(self.screen)
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"TT_WORKFLOW_HOME": tmp}), \
-                patch("ttwf.cli.Terminal.current", return_value=view), patch("sys.stdin.isatty", return_value=True):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"ORCHESTRA_HOME": tmp}), \
+                patch("orchestra_core.cli.Terminal.current", return_value=view), patch("sys.stdin.isatty", return_value=True):
             batch, status = io.StringIO(), io.StringIO()
             with redirect_stdout(batch):
                 self.assertEqual(main(["demo", "--batch"]), 0)
@@ -108,7 +108,7 @@ class TerminalLayout(unittest.TestCase):
             with view.working(object()):
                 view.report({"kind": "lead"})
                 started = view.last_update
-                with patch("ttwf.terminal.time.monotonic", return_value=started + 5):
+                with patch("orchestra_core.terminal.time.monotonic", return_value=started + 5):
                     view.tick(started)
             os.set_blocking(master, False)
             status = view.ink("00:05  Lead is working", "36")

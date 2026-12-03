@@ -5,8 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ttwf.backend import Codex
-from ttwf.store import WorkflowError
+from orchestra_core.backend import Codex
+from orchestra_core.store import WorkflowError
 
 
 # A real subprocess implementing just the documented exec JSONL interface.
@@ -16,11 +16,11 @@ from pathlib import Path
 args = sys.argv[1:]
 prompt = sys.stdin.read()
 schema = json.loads(Path(args[args.index("--output-schema")+1]).read_text())
-with Path(os.environ["TTWF_TRACE"]).open("a") as stream:
+with Path(os.environ["ORCHESTRA_TEST_TRACE"]).open("a") as stream:
     stream.write(json.dumps([args, prompt, schema, os.getcwd()]) + "\\n")
 def emit(kind, **data):
     print(json.dumps(dict(type=kind, **data)), flush=True)
-mode = os.environ.get("TTWF_STUB","ok")
+mode = os.environ.get("ORCHESTRA_TEST_STUB","ok")
 if mode == "exit":
     sys.stderr.write("synthetic provider unavailable")
     sys.exit(3)
@@ -56,7 +56,7 @@ class Adapter(unittest.TestCase):
         exe.write_text(STUB)
         exe.chmod(0o700)
         self.trace = self.root/"trace.jsonl"
-        env = patch.dict(os.environ, {"TT_CODEX_BIN":str(exe), "TTWF_TRACE":str(self.trace)})
+        env = patch.dict(os.environ, {"ORCHESTRA_CODEX_BIN":str(exe), "ORCHESTRA_TEST_TRACE":str(self.trace)})
         env.start()
         self.addCleanup(env.stop)
         self.backend = Codex()
@@ -84,44 +84,44 @@ class Adapter(unittest.TestCase):
         self.assertTrue(any(k=="subagent" and v["receiver_thread_ids"]==["child-1"] for k,v in self.events))
 
     def test_nonzero_provider_error_is_visible(self):
-        with patch.dict(os.environ, TTWF_STUB="exit"), self.assertRaisesRegex(WorkflowError,"provider unavailable"):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="exit"), self.assertRaisesRegex(WorkflowError,"provider unavailable"):
             self.call()
 
     def test_failed_turn_is_not_success(self):
-        with patch.dict(os.environ, TTWF_STUB="failed"), self.assertRaisesRegex(WorkflowError,"turn failed"):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="failed"), self.assertRaisesRegex(WorkflowError,"turn failed"):
             self.call()
 
     def test_missing_final_event_rejected(self):
-        with patch.dict(os.environ, TTWF_STUB="truncated"), self.assertRaises(WorkflowError):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="truncated"), self.assertRaises(WorkflowError):
             self.call()
 
     def test_missing_new_thread_id_rejected(self):
-        with patch.dict(os.environ, TTWF_STUB="missing-thread"), self.assertRaises(WorkflowError):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="missing-thread"), self.assertRaises(WorkflowError):
             self.call()
 
     def test_mismatched_resume_id_rejected(self):
-        with patch.dict(os.environ, TTWF_STUB="wrong-thread"), self.assertRaisesRegex(WorkflowError,"different thread"):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="wrong-thread"), self.assertRaisesRegex(WorkflowError,"different thread"):
             self.call("thread-fixture")
 
     def test_invalid_structured_output_rejected(self):
-        with patch.dict(os.environ, TTWF_STUB="invalid"), self.assertRaisesRegex(WorkflowError,"JSON"):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="invalid"), self.assertRaisesRegex(WorkflowError,"JSON"):
             self.call()
 
     def test_explicit_failure_wins_over_complete_output_and_zero_exit(self):
         for mode in ("failed-before-completion", "failed-after-completion"):
-            with self.subTest(mode=mode), patch.dict(os.environ, TTWF_STUB=mode):
+            with self.subTest(mode=mode), patch.dict(os.environ, ORCHESTRA_TEST_STUB=mode):
                 with self.assertRaisesRegex(WorkflowError, "synthetic terminal failure"):
                     self.call()
 
     def test_later_unfinished_turn_cannot_reuse_prior_completion(self):
-        with patch.dict(os.environ, TTWF_STUB="second-truncated"), self.assertRaises(WorkflowError):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="second-truncated"), self.assertRaises(WorkflowError):
             self.call()
 
     def test_transient_error_can_recover_in_same_turn(self):
-        with patch.dict(os.environ, TTWF_STUB="recovered"):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="recovered"):
             self.assertEqual(self.call()["outcome"], "done")
 
     def test_invalid_thread_type_is_never_saved_for_resume(self):
-        with patch.dict(os.environ, TTWF_STUB="invalid-thread-type"), self.assertRaises(WorkflowError):
+        with patch.dict(os.environ, ORCHESTRA_TEST_STUB="invalid-thread-type"), self.assertRaises(WorkflowError):
             self.call()
         self.assertFalse(any(kind == "thread" for kind, value in self.events))

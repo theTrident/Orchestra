@@ -2,6 +2,7 @@
 import re
 
 from .coordination import plan_jobs
+from .evidence import describe_issues, review_issues
 from .store import WorkflowError
 
 
@@ -14,11 +15,16 @@ def array(items):
 
 
 TEXT = {"type": "string"}
-JOB = obj({"worker": TEXT, "instruction": TEXT, "inputs": array(TEXT)})
-LEAD = obj({"action": {"type": "string", "enum": ["delegate", "ask", "finish", "adjust"]},
-            "message": TEXT, "jobs": array(JOB), "options": array(TEXT), "recommendation": TEXT})
+RESOURCE_ACCESS = obj({"read": array(TEXT), "write": array(TEXT)})
+CRITERION = obj({"criterion": TEXT, "files": array(TEXT), "decisions": array(TEXT)})
+JOB = obj({"worker": TEXT, "instruction": TEXT, "inputs": array(TEXT),
+           "resources": RESOURCE_ACCESS, "acceptance": array(CRITERION), "recheck": TEXT})
+LEAD = obj({"action": {"type": "string", "enum": ["delegate", "ask", "finish", "finish_incomplete", "adjust", "recall"]},
+            "message": TEXT, "references": array(TEXT), "jobs": array(JOB), "options": array(TEXT), "recommendation": TEXT})
+CHECK = obj({"criterion": TEXT, "outcome": {"type": "string", "enum": ["pass", "fail", "not_run"]},
+             "observation": TEXT})
 WORKER = obj({"outcome": {"type": "string", "enum": ["done", "needs_input", "checkpoint", "ask_peer", "use_delivery"]},
-              "summary": TEXT, "evidence": array(TEXT), "peer": TEXT})
+              "summary": TEXT, "evidence": array(TEXT), "peer": TEXT, "checks": array(CHECK)})
 
 
 def shape(value, schema):
@@ -32,13 +38,33 @@ def shape(value, schema):
 
 
 def validate_lead(action, state, live=False):
+    if isinstance(action, dict):
+        action = {"references": [], **action}
+    if isinstance(action, dict) and isinstance(action.get("jobs"), list):
+        # Older providers and local commands only supplied worker, instruction, and inputs.
+        jobs = [{"resources": {"read": [], "write": []}, "acceptance": [], "recheck": "", **job}
+                if isinstance(job, dict) else job for job in action["jobs"]]
+        action = dict(action, jobs=jobs)
     if not shape(action, LEAD) or not action["message"].strip():
         raise WorkflowError("The lead returned an invalid action")
     jobs = action["jobs"]
+    if action["action"] == "recall":
+        if not action["references"] or jobs or action["options"] or action["recommendation"]:
+            raise WorkflowError("A recall action needs record references and no jobs, options or recommendation.")
+        return {}
+    if action["references"]:
+        raise WorkflowError("Use references only with the recall action.")
     if (action["action"] == "adjust") != live:
         raise WorkflowError("Use adjust during live review, and delegate, ask or finish during planning")
     if not live and bool(jobs) != (action["action"] == "delegate"):
         raise WorkflowError("A delegate action requires at least one job. Other actions must have an empty jobs array.")
+    if action["action"] in ("finish", "finish_incomplete"):
+        issues = review_issues(state)
+        if issues and action["action"] == "finish":
+            raise WorkflowError("Acceptance still requires review. Delegate with recheck set to the affected task ID, "
+                                "ask the operator, or finish_incomplete.\n" + describe_issues(issues))
+        if not issues and action["action"] == "finish_incomplete":
+            raise WorkflowError("Use finish_incomplete only for an outstanding acceptance issue.")
     names = set()
     for job in jobs:
         name = job["worker"]
@@ -58,8 +84,11 @@ def validate_lead(action, state, live=False):
 
 
 def validate_worker(reply):
+    if isinstance(reply, dict):
+        reply = {"checks": [], **reply}
     if isinstance(reply, dict) and "peer" not in reply and reply.get("outcome") in ("done", "needs_input"):
         reply = dict(reply, peer="")
     if (not shape(reply, WORKER) or not reply["summary"].strip()
+            or any(not check["observation"].strip() for check in reply["checks"])
             or bool(reply["peer"].strip()) != (reply["outcome"] in ("ask_peer", "use_delivery"))):
         raise WorkflowError("The worker returned an incomplete delivery")

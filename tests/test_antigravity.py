@@ -9,8 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from ttwf.antigravity import Antigravity, agy_bin
-from ttwf.store import WorkflowError
+from orchestra_core.antigravity import Antigravity, agy_bin
+from orchestra_core.store import WorkflowError
 
 
 CONVERSATION = "conversation-1"
@@ -99,7 +99,7 @@ class AntigravityProtocol(unittest.TestCase):
     def test_arguments_preserve_native_permissions_and_resume_only_the_named_thread(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "reply schema.json"
-            with patch.dict(os.environ, TT_AGY_BIN=shutil.which("true")):
+            with patch.dict(os.environ, ORCHESTRA_AGY_BIN=shutil.which("true")):
                 driver = Antigravity()
             cmd = driver._command(None, {}, path)
             self.assertIn("--sandbox", cmd)
@@ -118,6 +118,6 @@ class AntigravityProtocol(unittest.TestCase):
                     driver._command(None, options, path)
 
     def test_missing_configured_binary_reports_how_to_select_it(self):
-        with patch.dict(os.environ, TT_AGY_BIN="/nonexistent/test-fixture/agy"), self.assertRaisesRegex(
-                WorkflowError, "TT_AGY_BIN"):
+        with patch.dict(os.environ, ORCHESTRA_AGY_BIN="/nonexistent/test-fixture/agy"), self.assertRaisesRegex(
+                WorkflowError, "ORCHESTRA_AGY_BIN"):
             agy_bin()

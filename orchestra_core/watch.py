@@ -12,6 +12,8 @@ import tty
 from pathlib import Path
 
 from .coordination import find_task
+from .evidence import review_issues
+from .history import recall
 from .store import WorkflowError
 
 
@@ -45,6 +47,11 @@ def worker_view(state, selector="", *, checkpoints=False):
     lines = [f"{t['id']}  {t['worker']}  {task_status(state, t)}", t["instruction"]]
     if t["inputs"]:
         lines.append("Inputs  " + ", ".join(t["inputs"]))
+    for access, names in t.get("resources", {}).items():
+        if names:
+            lines.append(f"Resource {access}  " + ", ".join(names))
+    for check in t.get("verification", []):
+        lines.append(f"{check['criterion']}  {check['outcome']}  {check['observation']}")
     lines.extend("Constraint  " + text for text in t.get("constraints", []))
     for label, result in (("Checkpoint", t.get("checkpoint")), ("Delivery", t.get("result"))):
         if result:
@@ -61,17 +68,32 @@ def worker_view(state, selector="", *, checkpoints=False):
     return "\n".join(lines)
 
 
+def evidence_view(state, references, check=False):
+    if not references:
+        raise WorkflowError("Choose a saved record, for example T1, A1 or Q1.")
+    records = recall(state, references)
+    if check:
+        if any(not ref.startswith("T") for ref in references):
+            raise WorkflowError("Use --check with delivery IDs such as T1.")
+        records = {"records": records, "review_issues": review_issues(state, references)}
+    return json.dumps(records, ensure_ascii=False, indent=2)
+
+
 def inspection(store, run_id, text, active):
     command, _, arg = text.partition(" ")
     if command == "/help":
         return ("Type a message to the lead while it works. /next TASK queues work. /after WORKER SOURCE adds a dependency. "
                 "/workers lists the team. /worker NAME opens its view. /status shows progress. /report shows the handoff. "
-                "/lead TEXT adds context at a decision.")
+                "/evidence T1 reads the full delivery. "
+                "/lead TEXT adds context at a decision. /remember RULE and /remember-project RULE save a preference with an answer.")
     if active and command == "/quit":
         return "Detach tmux to leave the team running. Ctrl-C interrupts the current turn."
-    if command not in ("/workers", "/worker", "/status", "/report"):
+    if command not in ("/workers", "/worker", "/status", "/report", "/evidence"):
         return None
     state = store.read(run_id)
+    if command == "/evidence":
+        args = arg.split()
+        return evidence_view(state, [word for word in args if word != "--check"], "--check" in args)
     if command == "/report":
         from .handoff import handoff_report
         return handoff_report(state)
@@ -110,7 +132,7 @@ def open_worker(store, state, selector):
     name = worker_name(state, selector)
     pane = os.environ.get("TMUX_PANE")
     if not (pane and os.environ.get("TMUX") and shutil.which("tmux")):
-        return worker_view(state, selector) + f"\nLive view in another terminal: codex-work worker {name} --run {state['id']} --watch"
+        return worker_view(state, selector) + f"\nLive view in another terminal: orchestra worker {name} --run {state['id']} --watch"
 
     def tmux(*args):
         try:
@@ -123,16 +145,19 @@ def open_worker(store, state, selector):
 
     session = tmux("display-message", "-p", "-t", pane, "#{session_id}")
     marker = f"{state['id']}/{name}"
-    for row in tmux("list-windows", "-t", session, "-F", "#{window_id} #{@codex_work_worker}").splitlines():
+    window_format = "#{window_id} #{?@orchestra_worker,#{@orchestra_worker},#{@codex_work_worker}}"
+    for row in tmux("list-windows", "-t", session, "-F", window_format).splitlines():
         window, _, value = row.partition(" ")
         if value == marker:
             tmux("select-window", "-t", session + ":" + window)
             return f"Opened the existing view for {name}."
-    launcher = str(Path(__file__).resolve().parents[1] / "codex-work")
+    launcher = str(Path(__file__).resolve().parents[1] / "orchestra")
+    # An observer only needs this snapshot, including runs in a legacy or provider-specific directory.
+    run_root = store.directory(state["id"]).parent
     window = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session + ":", "-n", "worker-" + name,
-                  "-c", state["workspace"], "env", "TT_WORKFLOW_HOME=" + str(store.root), sys.executable, "-B",
+                  "-c", state["workspace"], "env", "ORCHESTRA_HOME=" + str(run_root), sys.executable, "-B",
                   launcher, "worker", name, "--run", state["id"], "--watch")
-    tmux("set-option", "-w", "-t", window, "@codex_work_worker", marker)
+    tmux("set-option", "-w", "-t", window, "@orchestra_worker", marker)
     tmux("select-window", "-t", session + ":" + window)
     return f"Opened the live view for {name}."
 

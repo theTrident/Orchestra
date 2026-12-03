@@ -7,7 +7,10 @@ from .antigravity import Antigravity
 from .backend import Codex
 from .coordination import commit_jobs, delivery_input, find_task
 from .demo import Demo, seating_goal, seating_guests
+from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
+from .history import lead_history, recall
 from .protocol import validate_lead, validate_worker
+from .resources import conflicts
 from .store import StaleDraft, WorkflowError, now
 
 
@@ -39,6 +42,7 @@ class Runner:
 
     def _start_goal(self, text):
         self.state["goals"].append(text)
+        self.state.pop("acceptance_status", None)
         self.state.update(phase="lead", result=None)
         self.event("followup", text)
 
@@ -95,14 +99,14 @@ class Runner:
             return ""
 
     def drive(self, run_id, *, answer=None, remember=None, followup=None, expected_goal_count=None, retry=False,
-              command=None, interaction=None):
+              command=None, interaction=None, remember_project=None):
         with self.store.lock(run_id) as driver_lock:
             self.state = state = self.store.read(run_id)
             if answer is not None:
-                self._answer(*answer, remember=remember)
+                self._answer(*answer, remember=remember, remember_project=remember_project)
             if followup is not None:
                 if expected_goal_count is not None and len(state["goals"]) != expected_goal_count:
-                    raise WorkflowError("Another terminal has already started the next task. Use codex-work resume to see it.")
+                    raise WorkflowError("Another terminal has already started the next task. Use orchestra resume to see it.")
                 if state["phase"] != "done" or state.get("queued_tasks"):
                     raise WorkflowError("Resume the team before giving it another follow-up.")
                 self._start_goal(self._goal_text(followup))
@@ -114,7 +118,7 @@ class Runner:
                      if x["status"] in ("running", "error")]
             if dirty:
                 if not retry:
-                    raise WorkflowError("A turn was interrupted or failed. Inspect its status, then use codex-work resume --retry in its workspace.")
+                    raise WorkflowError("A turn was interrupted or failed. Inspect its status, then use orchestra resume --retry in its workspace.")
                 for item in dirty:
                     item["status"] = "ready"
                 state["error"] = None
@@ -155,11 +159,14 @@ class Runner:
                 self.event("interrupted", "Driver interrupted. Run state saved.")
                 raise
 
-    def _answer(self, question_id, text, remember):
+    def _answer(self, question_id, text, remember, remember_project=None):
         state = self.state
         if state["phase"] != "waiting" or state["questions"][-1]["id"] != question_id:
             raise WorkflowError("This question has already been answered or is not the current open question")
-        if not text.strip() or (remember is not None and not remember.strip()):
+        if remember_project is not None and remember is not None:
+            raise WorkflowError("Choose either a backend preference or a project preference")
+        rule = remember if remember_project is None else remember_project
+        if not text.strip() or (rule is not None and not rule.strip()):
             raise WorkflowError("Enter a decision and a nonempty preference if you want to save one")
         question = state["questions"][-1]
         text = text.strip()
@@ -167,7 +174,9 @@ class Runner:
             number = int(text)
             if 1 <= number <= len(question["options"]):
                 text = question["options"][number - 1]
-        question.update(answer=text, remember=remember, answered_at=now())
+        question.update(answer=text, remember=rule, answered_at=now())
+        if remember_project is not None:
+            question["remember_scope"] = "project"
         state["phase"] = "lead"
         self.event("decision", text, question=question_id)
 
@@ -210,18 +219,17 @@ class Runner:
             context = self._context()
             context.update(workers=list(state["workers"]), team_size=state.get("team_size"),
                            operator_updates=[m["text"] for m in messages if not live or not m["reviewed"]])
+            context["evidence_review"] = review_issues(state)
             if live:
                 context["live_review"] = [dict(id=t["id"], worker=t["worker"], status=t["status"], inputs=list(t["inputs"]),
                                                 instruction=t["instruction"], constraints=list(t.get("constraints", [])),
                                                 checkpoint=(t.get("checkpoint") or {}).get("summary"))
                                           for t in state["tasks"] if t.get("assignment", 1) == len(state["goals"])]
-            finishes = (e["text"] for e in state["events"] if e["kind"] == "finish")
-            context["previous_results"] = [dict(goal=g, result=r) for g, r in zip(state["goals"][:-1], finishes)]
-            context["tasks"] = [dict(id=t["id"], assignment=t.get("assignment"), worker=t["worker"],
-                                     instruction=t["instruction"], result=t["result"], supersedes=t.get("supersedes"))
-                                for t in state["tasks"] if t["status"] == "done"]
+            context.update(lead_history(state))
+        recalled = set()
+        gave_feedback = False
         try:
-            for attempt in range(2):
+            while True:
                 reply = self.backend.turn("lead", lead["thread"], context, lambda k, v: self._notify(lead, "lead", None, k, v))
                 with self.guard:
                     if len(self._messages()) != len(messages) or (not live and state["phase"] != "lead"):
@@ -230,8 +238,23 @@ class Runner:
                         return
                     try:
                         planned = validate_lead(reply, state, live)
+                        if reply["action"] == "recall":
+                            refs = reply["references"]
+                            if not set(refs).difference(recalled):
+                                raise WorkflowError("The requested records have already been returned in this planning turn.")
+                            context["recalled"] = recall(state, refs)
+                            assignments = {int(ref[1:]) for ref in refs if ref.startswith("A")}
+                            sources = {ref for ref in refs if ref.startswith("T")}
+                            for task in state["tasks"]:
+                                if task.get("assignment", 1) in assignments and task["status"] == "done":
+                                    sources.add(task["id"])
+                            context["recalled_evidence_review"] = review_issues(state, sorted(sources))
+                            recalled.update(refs)
+                            self.event("recall", "Read saved records " + ", ".join(refs), references=refs)
+                            continue
                     except WorkflowError as exc:
-                        if not attempt and (live or state.get("team_size") is not None):
+                        if not gave_feedback:
+                            gave_feedback = True
                             context["plan_feedback"] = str(exc)
                             continue
                         if live:
@@ -252,12 +275,18 @@ class Runner:
                         state["questions"].append(dict(id=f"Q{len(state['questions'])+1}", text=message,
                                                        options=reply["options"], recommendation=reply["recommendation"], answer=None))
                         state["phase"] = "waiting"
+                    elif action == "finish_incomplete":
+                        message = "Assignment incomplete. Outstanding checks:\n" + describe_issues(review_issues(state)) + "\n\n" + message
+                        state.update(phase="done", result=message, acceptance_status="incomplete")
                     else:
                         state.update(phase="done", result=message)
                     if not live:
                         state["error"] = None
                     details = {"affected": list(planned)} if planned else {}
-                    self.event("adjusted" if live else action, message, **details)
+                    event_kind = "finish" if action == "finish_incomplete" else action
+                    if action == "finish_incomplete":
+                        details["acceptance_status"] = "incomplete"
+                    self.event("adjusted" if live else event_kind, message, **details)
                     return
         except Exception as exc:
             with self.guard:
@@ -272,9 +301,9 @@ class Runner:
         pool = ThreadPoolExecutor(max_workers=limit + 1)
         futures, errors = {}, []
 
-        def start(actor, fn, *args):
+        def start(actor, fn, *args, claims=None):
             future = pool.submit(fn, *args)
-            futures[future] = actor
+            futures[future] = (actor, claims or {})
             future.add_done_callback(lambda _: self.wakeup.set())
 
         try:
@@ -288,12 +317,13 @@ class Runner:
                         except Exception as exc:
                             errors.append(str(exc))
                 with self.guard:
-                    busy = set(futures.values())
+                    busy = dict(futures.values())
                     review = any(not m["reviewed"] for m in self._messages())
                     if review and None not in busy and state["lead"]["status"] != "error":
                         start(None, self._lead, True)
-                        busy.add(None)
-                    done = {t["id"] for t in state["tasks"] if t["status"] == "done"}
+                        busy[None] = {}
+                    by_id = {t["id"]: t for t in state["tasks"]}
+                    done = {tid for tid, task in by_id.items() if task["status"] == "done"}
                     requests = state.get("peer_requests", [])
                     if None not in busy:
                         for peer, records in ((True, requests), (False, state["tasks"])):
@@ -301,9 +331,14 @@ class Runner:
                                 name = t["worker"]
                                 if len(busy) >= limit:
                                     break
-                                if t["status"] == "ready" and name not in busy and (peer or done.issuperset(t["inputs"])):
-                                    start(name, self._worker, t, peer)
-                                    busy.add(name)
+                                if t["status"] != "ready" or name in busy or (not peer and not done.issuperset(t["inputs"])):
+                                    continue
+                                target = by_id[t["target_task"]] if peer else t
+                                claims = target.get("resources", {})
+                                if any(conflicts(claims, held) for held in busy.values()):
+                                    continue
+                                start(name, self._worker, t, peer, target.get("revision", 0), claims=claims)
+                                busy[name] = claims
                     if not futures:
                         if errors:
                             raise WorkflowError(" / ".join(errors))
@@ -319,7 +354,7 @@ class Runner:
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
 
-    def _worker(self, item, peer=False):
+    def _worker(self, item, peer, scheduled_revision):
         state = self.state
         name = item["worker"]
         actor = state["workers"][name]
@@ -327,6 +362,9 @@ class Runner:
             with self.guard:
                 by_id = {t["id"]: t for t in state["tasks"]}
                 task = by_id[item["target_task"]] if peer else item
+                if scheduled_revision != task.get("revision", 0):
+                    # The new turn must obtain its revised reservations before starting.
+                    return
                 if not peer and any(by_id[tid]["status"] != "done" for tid in task["inputs"]):
                     return
                 revision = task.get("revision", 0)
@@ -338,22 +376,44 @@ class Runner:
                     self.event("work", f"{task['id']} -> {name}{sources}: {task['instruction']}",
                                actor=name, task=task["id"], inputs=task["inputs"])
                 ctx = self._context()
+                criteria = task.get("acceptance", []) if not peer else []
+                if criteria:
+                    ctx["acceptance"] = criteria
+                if task.get("resources"):
+                    ctx["resources"] = task["resources"]
                 ctx.update(worker=name, task_id=task["id"], instruction=task["instruction"], peers=list(state["workers"]),
                            constraints=list(task.get("constraints", [])), checkpoint=task.get("checkpoint"),
-                           inputs=[dict(id=tid, worker=by_id[tid]["worker"], result=by_id[tid]["result"])
+                           inputs=[dict(id=tid, worker=by_id[tid]["worker"], result=by_id[tid]["result"],
+                                        **({"verification": by_id[tid]["verification"]} if by_id[tid].get("verification") else {}))
                                    for tid in task["inputs"] if by_id[tid]["status"] == "done"],
                            peer_replies=[dict(id=m["id"], worker=m["worker"], question=m["question"], result=m["result"])
                                          for m in state.get("peer_requests", []) if m["requester"] == task["id"] and m["status"] == "done"])
                 if peer:
                     ctx["peer_request"] = dict(id=item["id"], requester=item["source"], question=item["question"],
                                                evidence=item["evidence"], own_delivery=task.get("result"))
+                elif task.get("supersedes"):
+                    previous = task["supersedes"]
+                    newer = replacements(state["tasks"])
+                    ctx["recheck"] = dict(task=previous, peer_sources=[
+                        dict(worker=m["worker"], question=m["question"], previous_task=m["target_task"],
+                             current_task=current_source(m["target_task"], newer))
+                        for m in state.get("peer_requests", []) if m["requester"] == previous and m["status"] == "done"])
+            before = snapshot(criteria, state) if criteria else None
             reply = self.backend.turn("worker", actor["thread"], ctx, lambda k, v: self._notify(actor, name, task["id"], k, v))
             validate_worker(reply)
+            records = []
+            if criteria and reply["outcome"] in ("done", "needs_input"):
+                after = snapshot(criteria, state)
+                records = record_checks(criteria, reply, before, after, state["workspace"])
             with self.guard:
                 if peer:
+                    if revision != task.get("revision", 0):
+                        item["status"] = "ready"
+                        self.event("recheck", f"{name} will answer {item['id']} using the revised task", actor=name, task=task["id"])
+                        return
                     if reply["outcome"] not in ("done", "needs_input"):
                         raise WorkflowError("A peer reply must return available findings or explain what is missing.")
-                    item.update(status="done", result=reply, error=None)
+                    item.update(status="done", result=reply, source_revision=revision, error=None)
                     by_id[item["requester"]]["status"] = "ready"
                     self.event("peer_reply", f"{name} -> {item['source']}  {reply['summary']}", actor=name, task=task["id"],
                                request=item["id"], recipient=item["source"])
@@ -392,6 +452,8 @@ class Runner:
                     task.update(status="ready", checkpoint=reply)
                     self.event("checkpoint", reply["summary"], actor=name, task=task["id"], evidence=reply["evidence"])
                 else:
+                    if criteria:
+                        task["verification"] = records
                     task.update(status="done", result=reply, error=None)
                     self.event("delivered", f"{task['id']} <- {name}: {reply['summary']}", actor=name, task=task["id"])
         except Exception as exc:

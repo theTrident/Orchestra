@@ -2,6 +2,7 @@
 from collections import defaultdict
 from textwrap import indent
 
+from .history import conclusions
 from .watch import plain, task_status
 
 
@@ -42,24 +43,21 @@ def handoff_report(state):
                 _field(rows, f"Option {number}", option)
             _field(rows, "Recommendation", question.get("recommendation"))
         _field(rows, "Answer", question.get("answer"))
-        _field(rows, "Remembered preference", question.get("remember"))
+        scope = "Project preference (all backends)" if question.get("remember_scope") == "project" else "Remembered preference"
+        _field(rows, scope, question.get("remember"))
     for number, queued in enumerate(state.get("queued_tasks", []), 1):
         _field(rows, f"Queued assignment {number}", queued)
 
     # Old snapshots store past conclusions in finish events and scope tasks to
     # assignment 1 when their assignment number is absent.
-    conclusions = {}
+    results = conclusions(state)
     notices = defaultdict(list)
     assignment = 1
     for event in state.get("events", []):
         if event["kind"] == "followup":
             assignment += 1
-        elif event["kind"] == "finish":
-            conclusions[assignment] = event["text"]
         elif event["kind"] == "permission":
             notices[assignment].append(event["text"])
-    if state.get("result"):
-        conclusions[len(goals)] = state["result"]
     tasks = defaultdict(list)
     replacements = {}
     for task in state.get("tasks", []):
@@ -72,7 +70,7 @@ def handoff_report(state):
     for number in range(len(goals), 0, -1):
         rows.extend((f"## Assignment {number}", ""))
         _field(rows, "Goal", goals[number - 1])
-        _field(rows, "Lead conclusion", conclusions.get(number))
+        _field(rows, "Lead conclusion", results.get(number))
         for notice in notices[number]:
             _field(rows, "Permission notice", notice)
         for note in state.get("operator_messages", []):
@@ -93,6 +91,15 @@ def handoff_report(state):
             if task.get("inputs"):
                 rows.extend(("Inputs: " + ", ".join(task["inputs"]), ""))
             _field(rows, "Assignment", task["instruction"])
+            for access, names in task.get("resources", {}).items():
+                _field(rows, f"Resource {access}", ", ".join(names))
+            for criterion in task.get("acceptance", []):
+                _field(rows, "Required check", criterion["criterion"])
+            for check in task.get("verification", []):
+                _field(rows, f"Check ({check['outcome']})", f"{check['criterion']} — {check['observation']}")
+                _field(rows, "Checked commit", check.get("commit"))
+                if check.get("unstable"):
+                    _field(rows, "Check scope", "Inputs changed during this turn.")
             for constraint in task.get("constraints", []):
                 _field(rows, "Constraint", constraint)
             _field(rows, "Worker error", task.get("error"))

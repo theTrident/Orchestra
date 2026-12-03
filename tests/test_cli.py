@@ -8,14 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-COMMAND = str(ROOT / "codex-work")
+COMMAND = str(ROOT / "orchestra")
 
 
 class Terminal(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.env = dict(os.environ, TT_WORKFLOW_HOME=str(Path(self.tmp.name)/"records"), PYTHONDONTWRITEBYTECODE="1")
+        self.env = dict(os.environ, ORCHESTRA_HOME=str(Path(self.tmp.name)/"records"), PYTHONDONTWRITEBYTECODE="1")
 
     def invoke(self, *args, stdin=None, cwd=None, command=COMMAND):
         return subprocess.run([command, *args], cwd=cwd or self.tmp.name, env=self.env, input=stdin,
@@ -77,7 +77,7 @@ class Terminal(unittest.TestCase):
         self.assertIn("Selected Orange Hall", text)
 
     def test_legacy_launcher_and_shortcuts_share_the_same_run(self):
-        old = self.invoke("demo", "--batch", command=str(ROOT / "tt-workflow"))
+        old = self.invoke("demo", "--batch", command=str(ROOT / "codex-work"))
         self.assertEqual(old.returncode, 0, old.stderr)
         before = json.loads(self.call("status", "--json"))
         self.assertIn(before["id"], old.stdout)
@@ -127,7 +127,7 @@ class Terminal(unittest.TestCase):
         paths = []
         for stamp in ("2026-01-02T01:00:00+00:00", "2026-01-01T01:00:00+00:00"):
             self.call("demo", "--interactive", stdin="1\n")
-            match = next(p for p in Path(self.env["TT_WORKFLOW_HOME"]).glob("*/state.json") if p not in paths)
+            match = next(p for p in Path(self.env["ORCHESTRA_HOME"]).glob("*/state.json") if p not in paths)
             state = json.loads(match.read_text())
             state["updated"] = stamp
             match.write_text(json.dumps(state))
@@ -163,9 +163,9 @@ class Terminal(unittest.TestCase):
         self.assertEqual(json.loads(self.call("status", active["id"], "--json")), active)
 
     def test_engineering_shortcuts_forward_the_terminal_mode(self):
-        from ttwf.cli import main
+        from orchestra_core.cli import main
         for case, flag in (("dma", "--interactive"), ("telemetry", "--batch")):
-            with self.subTest(case=case), patch("ttwf.cli.os.execv", side_effect=SystemExit(17)) as launch:
+            with self.subTest(case=case), patch("orchestra_core.cli.os.execv", side_effect=SystemExit(17)) as launch:
                 with self.assertRaises(SystemExit) as exit_status:
                     main(["demo", case, flag])
                 self.assertEqual(exit_status.exception.code, 17)
@@ -174,12 +174,12 @@ class Terminal(unittest.TestCase):
                 self.assertEqual(argv[4:], ["--interactive"] if flag == "--interactive" else [])
 
     def test_bad_codex_path_fails_visibly(self):
-        self.env["TT_CODEX_BIN"] = "/does/not/exist"
+        self.env["ORCHESTRA_CODEX_BIN"] = "/does/not/exist"
         self.call("start", "Synthetic test", "--batch", ok=False)
         self.assertIn("Synthetic test", self.call("list"))
 
     def test_backend_selection_and_preflight(self):
-        self.env.update(TT_AGY_BIN="/no-such-agy", TT_CODEX_BIN="/no-such-codex")
+        self.env.update(ORCHESTRA_AGY_BIN="/no-such-agy", ORCHESTRA_CODEX_BIN="/no-such-codex")
         for invocation, stdin in [
             (("--backend", "agy", "start", "Synthetic task"), None),
             (("start", "--backend", "antigravity", "Synthetic task"), None),
@@ -201,7 +201,7 @@ class Terminal(unittest.TestCase):
     def test_backend_override_is_resolved_before_workspace_change(self):
         work = Path(self.tmp.name) / "project"
         work.mkdir()
-        self.env["TT_AGY_BIN"] = "./provider"
+        self.env["ORCHESTRA_AGY_BIN"] = "./provider"
         for folder in (Path(self.tmp.name), work):
             launcher = folder / "provider"
             launcher.write_text(f"#!/bin/sh\necho chosen-{folder.name} >&2\nexit 1\n")
@@ -212,7 +212,7 @@ class Terminal(unittest.TestCase):
         self.assertNotIn("chosen-project", result.stderr)
 
     def test_explicit_resume_provider_cannot_switch_a_saved_team(self):
-        self.env.update(TT_AGY_BIN="/no-such-agy", TT_CODEX_BIN="/no-such-codex")
+        self.env.update(ORCHESTRA_AGY_BIN="/no-such-agy", ORCHESTRA_CODEX_BIN="/no-such-codex")
         demo = self.call("demo", "--batch")
         run = re.search(r"Run ID  ([0-9a-f]+)", demo)[1]
         direct = self.invoke("--backend", "agy", "resume", run, "--batch")
@@ -234,7 +234,7 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.call("status", "--json"), before)
 
     def test_damaged_run_is_reported_and_other_workflows_can_progress(self):
-        damaged = Path(self.env["TT_WORKFLOW_HOME"]) / "cafebeef1234"
+        damaged = Path(self.env["ORCHESTRA_HOME"]) / "cafebeef1234"
         damaged.mkdir(parents=True)
         statefile = damaged / "state.json"
         for data in (b'{"partial":', b'[]', b'{}', b'\xff'):

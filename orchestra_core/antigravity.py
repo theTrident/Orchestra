@@ -8,10 +8,10 @@ from .store import WorkflowError
 
 
 def agy_bin():
-    name = os.environ.get("TT_AGY_BIN") or "agy"
+    name = os.environ.get("ORCHESTRA_AGY_BIN") or os.environ.get("TT_AGY_BIN") or "agy"
     executable = shutil.which(name)
     if executable is None:
-        raise WorkflowError(f"Antigravity CLI executable was not found: {name}. Install agy or set TT_AGY_BIN.")
+        raise WorkflowError(f"Antigravity CLI executable was not found: {name}. Install agy or set ORCHESTRA_AGY_BIN.")
     return executable
 
 

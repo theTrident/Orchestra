@@ -25,14 +25,14 @@ def wait_for(check, message):
 def main():
     if not shutil.which("tmux"):
         raise SystemExit("tmux is required")
-    with tempfile.TemporaryDirectory(prefix="ttwf-pane-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="orchestra-pane-") as tmp:
         folder = Path(tmp)
         state_dir = folder / "records"
         fixture = folder / "codex-fixture"
         shutil.copyfile(ROOT / "tests/fixtures/codex_wait.py", fixture)
         fixture.chmod(0o700)
         env = os.environ.copy()
-        env.update(TT_WORKFLOW_HOME=str(state_dir), TT_CODEX_BIN=str(fixture), PYTHONDONTWRITEBYTECODE="1",
+        env.update(ORCHESTRA_HOME=str(state_dir), ORCHESTRA_CODEX_BIN=str(fixture), PYTHONDONTWRITEBYTECODE="1",
                    PATH=str(ROOT) + os.pathsep + env["PATH"])
         env.pop("TMUX", None)
         env.pop("NO_COLOR", None)
@@ -75,7 +75,7 @@ def main():
         try:
             pane = tmux("new-session", "-d", "-P", "-F", "#{pane_id}", "-s", "virtual", "-x", "112", "-y", "40",
                         "bash", "--noprofile", "--norc").stdout.strip()
-            enter(pane, "codex-work")
+            enter(pane, "orchestra")
             visible(pane, "Task for the lead")
             enter(pane, "/demo")
             waiting = wait_for(lambda: snapshot("waiting"), "The terminal did not reach the decision step")
@@ -86,15 +86,15 @@ def main():
             assert tmux("list-panes", "-t", "virtual", "-F", "#{pane_id}").stdout.count("\n") == 1
             other = tmux("split-window", "-d", "-h", "-P", "-F", "#{pane_id}", "-t", pane, "-c", str(folder),
                          "bash", "--noprofile", "--norc").stdout.strip()
-            enter(other, "codex-work status")
+            enter(other, "orchestra status")
             visible(other, waiting["id"])
             visible(other, "Awaiting your decision")
             enter(pane, "/quit")
-            visible(pane, "Saved. Continue with codex-work resume.")
+            visible(pane, "Saved. Continue with orchestra resume.")
             tmux("resize-window", "-t", "virtual", "-x", "112", "-y", "14")
             tmux("resize-pane", "-t", other, "-x", "40")
             wait_size(other, 40, 14)
-            enter(other, "codex-work resume")
+            enter(other, "orchestra resume")
             visible(other, "Your decision")
             visible(other, "1. Budget first")
             visible(other, "2. Capacity first")
@@ -109,10 +109,10 @@ def main():
             visible(other, "Lead conclusion")
             visible(other, "Guest count")
             enter(other, "/quit")
-            visible(other, "Saved. Continue with codex-work resume.")
+            visible(other, "Saved. Continue with orchestra resume.")
             tmux("kill-pane", "-t", other)
             tmux("resize-window", "-t", "virtual", "-y", "40")
-            enter(pane, "codex-work resume")
+            enter(pane, "orchestra resume")
             visible(pane, "Guest count")
             enter(pane, "125")
             second = wait_for(lambda: snapshot("done", 2), "The saved team did not finish its next assignment")
@@ -121,8 +121,8 @@ def main():
             assert second["tasks"][-1]["inputs"] == [t["id"] for t in second["tasks"][-3:-1]]
             assert "25 seats" in second["result"] and "15 spare seats" in second["result"]
             enter(pane, "/quit")
-            visible(pane, "Saved. Continue with codex-work resume.")
-            enter(pane, "codex-work")
+            visible(pane, "Saved. Continue with orchestra resume.")
+            enter(pane, "orchestra")
             visible(pane, "Task for the lead")
             enter(pane, "/workers 2")
             visible(pane, "Team size set to 2")
@@ -169,9 +169,18 @@ def main():
             watch_pane = wait_for(viewer, "The worker window did not open")
             visible(watch_pane, "Worker slow")
             visible(watch_pane, "printf fixture-count")
+            watch_window = tmux("display-message", "-p", "-t", watch_pane, "#{window_id}").stdout.strip()
+            marker = tmux("show-option", "-wqv", "-t", watch_window, "@orchestra_worker").stdout.strip()
+            assert marker == current["id"] + "/slow"
             tmux("select-window", "-t", main_window)
             enter(pane, "/worker slow")
             assert wait_for(viewer, "The worker window was not reselected") == watch_pane
+            # A viewer left open by the previous launcher can also be selected by the new CLI.
+            tmux("set-option", "-wu", "-t", watch_window, "@orchestra_worker")
+            tmux("set-option", "-w", "-t", watch_window, "@codex_work_worker", marker)
+            tmux("select-window", "-t", main_window)
+            enter(pane, "/worker slow")
+            assert wait_for(viewer, "The legacy worker window was not reselected") == watch_pane
             assert len(tmux("list-windows", "-t", "virtual").stdout.splitlines()) == 2
             tmux("send-keys", "-t", pane, "-l", "Review lot Z")
             visible(pane, "Review lot Z")
@@ -186,7 +195,7 @@ def main():
             assert json.loads(run_path.read_text())["goals"][-1] == "Verify the next order"
             tmux("send-keys", "-t", pane, "C-u")
             enter(pane, "/quit")
-            visible(pane, "Saved. Continue with codex-work resume.")
+            visible(pane, "Saved. Continue with orchestra resume.")
             print("PASS tmux: live steering, fixed team size, a queued order, worker window reuse, and a verified revision.")
         finally:
             tmux("kill-server", check=False)

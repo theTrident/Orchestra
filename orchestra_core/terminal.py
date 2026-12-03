@@ -126,7 +126,7 @@ class Terminal:
         self.line(line)
 
     def welcome(self):
-        self.heading("codex-work", Path.cwd().name or "/")
+        self.heading("Orchestra", Path.cwd().name or "/")
         self.hints("/demo  Practice", "/resume  Continue", "/backend agy  Antigravity",
                    "/solo  Lead only", "/workers N  Team size", "/quit  Exit")
 
@@ -135,7 +135,7 @@ class Terminal:
 
     def session(self, state, prompted=False, show_task=True):
         if not prompted:
-            self.heading("codex-work", Path(state["workspace"]).name or "/")
+            self.heading("Orchestra", Path(state["workspace"]).name or "/")
         self.row("Run", f"{state['id']}  {state['backend']}", "2")
         size = state.get("team_size")
         if size is not None:

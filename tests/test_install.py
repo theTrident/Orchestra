@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import runpy
 import subprocess
@@ -20,7 +21,7 @@ class InstallCommand(unittest.TestCase):
         self.account = Path(tmp.name) / "sample account"
         self.account.mkdir()
         self.bin = self.account / ".local/bin"
-        self.launcher = self.bin / "codex-work"
+        self.launcher = self.bin / "orchestra"
 
     def install(self, path=os.defpath, shell="/bin/bash"):
         with patch.object(Path, "home", return_value=self.account), redirect_stdout(io.StringIO()), \
@@ -39,13 +40,18 @@ class InstallCommand(unittest.TestCase):
         self.assertFalse((self.account / ".profile").exists())
         for profile in profiles:
             subprocess.run(["bash", "-n", str(profile)], check=True)
-        self.assertEqual(self.launcher.resolve(), ROOT / "codex-work")
+        self.assertEqual(self.launcher.resolve(), ROOT / "orchestra")
+        self.assertEqual((self.bin / "codex-work").resolve(), self.launcher.resolve())
         env = dict(os.environ, PATH=str(self.bin) + os.pathsep + os.defpath,
-                   TT_WORKFLOW_HOME=str(self.account / "state"))
-        reply = subprocess.run(["codex-work", "demo", "--interactive"], cwd=self.account, env=env,
-                               input="2\n", text=True, capture_output=True, timeout=15)
-        self.assertEqual(reply.returncode, 0, reply.stderr)
+                   ORCHESTRA_HOME=str(self.account / "state"))
+        subprocess.run(["codex-work", "demo", "--batch"], cwd=self.account, env=env,
+                       check=True, text=True, capture_output=True, timeout=15)
+        reply = subprocess.run(["orchestra", "resume", "--interactive"], cwd=self.account, env=env,
+                               input="2\n", check=True, text=True, capture_output=True, timeout=15)
         self.assertIn("Selected Orange Hall", reply.stdout)
+        final = subprocess.check_output(["codex-work", "status", "--json"], cwd=self.account, env=env,
+                                        text=True, timeout=15)
+        self.assertEqual(json.loads(final)["phase"], "done")
 
     def test_existing_path_needs_no_shell_file(self):
         self.install(str(self.bin) + os.pathsep + os.defpath)
@@ -61,7 +67,7 @@ class InstallCommand(unittest.TestCase):
     def test_preserves_a_conflicting_command_and_a_dangling_link(self):
         other = self.account / "other"
         other.mkdir()
-        command = other / "codex-work"
+        command = other / "orchestra"
         command.write_text("#!/bin/sh\nexit 0\n")
         command.chmod(0o755)
         with self.assertRaisesRegex(SystemExit, "already exists"):
@@ -73,3 +79,20 @@ class InstallCommand(unittest.TestCase):
             self.install()
         self.assertEqual(os.readlink(self.launcher), "previous-checkout")
         self.assertFalse((self.account / ".bashrc").exists())
+
+    def test_upgrade_keeps_an_existing_checkout_link(self):
+        self.bin.mkdir(parents=True)
+        old = self.bin / "codex-work"
+        old.symlink_to(ROOT / "codex-work")
+        self.install(str(self.bin) + os.pathsep + os.defpath)
+        self.assertEqual(old.readlink(), ROOT / "codex-work")
+        self.assertEqual(old.resolve(), self.launcher.resolve())
+
+    def test_install_keeps_an_independent_legacy_command(self):
+        self.bin.mkdir(parents=True)
+        old = self.bin / "codex-work"
+        old.write_text("#!/bin/sh\nexit 42\n")
+        old.chmod(0o755)
+        self.install(str(self.bin) + os.pathsep + os.defpath)
+        self.assertEqual(self.launcher.resolve(), ROOT / "orchestra")
+        self.assertEqual(subprocess.run([str(old)]).returncode, 42)

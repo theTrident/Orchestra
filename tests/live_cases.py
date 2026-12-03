@@ -7,9 +7,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ttwf.cli import report
-from ttwf.engine import Runner
-from ttwf.store import Store
+from orchestra_core.cli import report
+from orchestra_core.engine import Runner
+from orchestra_core.store import Store
 
 CASES = {
     "cards": (
@@ -73,7 +73,7 @@ def check(state, name):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("case", choices=[*CASES, "all"])
-    parser.add_argument("--check", metavar="RUN_ID", help="Recheck a live run in TT_WORKFLOW_HOME")
+    parser.add_argument("--check", metavar="RUN_ID", help="Recheck a live run in ORCHESTRA_HOME")
     args = parser.parse_args()
     if args.check:
         if args.case == "all":
@@ -81,7 +81,7 @@ def main():
         check(Store().read(args.check), args.case)
         print(f"PASS {args.case} {args.check}")
         return
-    root = Path(tempfile.mkdtemp(prefix="ttwf-live-"))
+    root = Path(tempfile.mkdtemp(prefix="orchestra-live-"))
     workspace = root/"workspace"
     workspace.mkdir()
     store = Store(root/"state")

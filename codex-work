@@ -1,13 +1,1 @@
-#!/usr/bin/env python3
-import signal
-
-from ttwf.cli import main
-
-
-def interrupt(signum, frame):
-    raise KeyboardInterrupt
-
-if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, interrupt)
-    signal.signal(signal.SIGHUP, interrupt)
-    raise SystemExit(main())
+orchestra

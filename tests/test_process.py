@@ -9,7 +9,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = str(ROOT / "tt-workflow")
+CLI = str(ROOT / "orchestra")
 
 
 class ProcessRecovery(unittest.TestCase):
@@ -21,7 +21,7 @@ class ProcessRecovery(unittest.TestCase):
         fixture = self.work / "codex"
         shutil.copyfile(ROOT / "tests/fixtures/codex_wait.py", fixture)
         fixture.chmod(0o700)
-        self.env = dict(os.environ, TT_WORKFLOW_HOME=str(self.records), TT_CODEX_BIN=str(fixture),
+        self.env = dict(os.environ, ORCHESTRA_HOME=str(self.records), ORCHESTRA_CODEX_BIN=str(fixture),
                         PYTHONDONTWRITEBYTECODE="1")
 
     def run_cli(self, *args):

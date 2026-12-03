@@ -178,7 +178,7 @@ def grade(workspace,phase,choice,seed):
                 actual=safe_call(summarize,{k:v.copy() for k,v in selected.items()},settings.copy(),policy)
                 checks.check("gate/"+label+"/"+policy,actual==want,f"seed={seed+n} {diff(actual,want)}" if actual!=want else "")
         if final and n%4==0:
-            with tempfile.TemporaryDirectory(prefix="ttwf-reshard-") as tmp:
+            with tempfile.TemporaryDirectory(prefix="orchestra-reshard-") as tmp:
                 root=Path(tmp)
                 rng.shuffle(records)
                 for ix in range(3):
@@ -197,7 +197,7 @@ def grade(workspace,phase,choice,seed):
             checks.check("published_release",published==want,diff(published,want) if published!=want else "")
         # The global incident has hard blockers. Isolate one canary cohort to exercise the operator's decision.
         canary = {k: v for k, v in truth.items() if k[0] == "Juniper" and k[1] == "scan" and k[2] < 6}
-        with tempfile.TemporaryDirectory(prefix="ttwf-canary-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="orchestra-canary-") as tmp:
             target = Path(tmp)
             jsonl(target / "canary.jsonl", [r for r in rows + late
                   if (r["board"], r["op"], r["seed"], r["build"]) in canary])

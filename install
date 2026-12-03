@@ -8,7 +8,6 @@ from pathlib import Path
 
 
 PATH_SETUP = b'''
-# Make user commands available (codex-work).
 case ":${PATH-}:" in
     *":$HOME/.local/bin:"*) ;;
     *) export PATH="$HOME/.local/bin${PATH:+:$PATH}" ;;
@@ -26,21 +25,30 @@ def add_path(profile):
             print(f"Added the user command directory to {profile}")
 
 
-def install():
-    home = Path.home()
-    source = Path(__file__).resolve().with_name("codex-work")
-    target = home / ".local/bin/codex-work"
-    existing = shutil.which("codex-work")
+def link_command(source, target):
+    existing = shutil.which(target.name)
     if existing and Path(existing).resolve() != source:
-        raise SystemExit(f"Another codex-work command already exists at {existing}.")
+        return f"Another {target.name} command already exists at {existing}."
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
         target.symlink_to(source)
     except FileExistsError:
         if not target.is_symlink() or target.resolve() != source:
-            raise SystemExit(f"Another file already exists at {target}.")
+            return f"Another file already exists at {target}."
     print(f"Installed {target}")
-    if any(Path(p).resolve() == target.parent.resolve() for p in os.get_exec_path()):
+
+
+def install():
+    home = Path.home()
+    source = Path(__file__).resolve().with_name("orchestra")
+    command_dir = home / ".local/bin"
+    conflict = link_command(source, command_dir / "orchestra")
+    if conflict:
+        raise SystemExit(conflict)
+    conflict = link_command(source, command_dir / "codex-work")
+    if conflict:
+        print(f"Keeping the existing codex-work command. {conflict}")
+    if any(Path(p).resolve() == command_dir.resolve() for p in os.get_exec_path()):
         return
     shell = Path(os.environ.get("SHELL", "")).name
     if shell == "bash":
@@ -50,9 +58,9 @@ def install():
     elif shell == "zsh":
         add_path(Path(os.environ.get("ZDOTDIR") or home) / ".zshrc")
     else:
-        print(f"Add {target.parent} to your shell's PATH to use codex-work by name.")
+        print(f"Add {command_dir} to your shell's PATH to use orchestra by name.")
         return
-    print("Open a new terminal to use codex-work by name.")
+    print("Open a new terminal to use orchestra by name.")
 
 
 if __name__ == "__main__":

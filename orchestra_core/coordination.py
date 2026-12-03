@@ -1,6 +1,8 @@
 """Plan task dependencies without changing saved deliveries."""
 from graphlib import CycleError, TopologicalSorter
 
+from .evidence import current_source, replacements, validate_contract
+from .resources import combine_resources
 from .store import WorkflowError
 
 
@@ -17,11 +19,16 @@ def plan_jobs(state, jobs, live=False):
     by_id = {t["id"]: t for t in tasks}
     latest = {t["worker"]: t for t in tasks if "worker" in t and t.get("assignment", 1) == assignment}
     named = {name: t["id"] for name, t in latest.items()}
+    newer = replacements(tasks)
     planned = {}
     next_id = len(tasks) + 1
     for job in jobs:
         name = job["worker"]
         old = latest.get(name) if live else None
+        if job.get("recheck"):
+            old = by_id.get(job["recheck"])
+            if not old or old["status"] != "done" or old["worker"] != name or old["id"] in newer:
+                raise WorkflowError("Recheck a completed, unreplaced task with its original worker.")
         if old and old["status"] != "done":
             item = dict(old)
             constraints = old.get("constraints", [])
@@ -32,8 +39,24 @@ def plan_jobs(state, jobs, live=False):
                         status="ready", inputs=[], result=None)
             next_id += 1
             if old:
-                item.update(supersedes=old["id"], inputs=[old["id"]], instruction=old["instruction"],
+                sources = [current_source(ref, newer) for ref in old["inputs"] if ref != old.get("supersedes")]
+                item.update(supersedes=old["id"], inputs=[old["id"], *sources], instruction=old["instruction"],
                             constraints=[*old.get("constraints", []), job["instruction"]])
+        criteria = {c["criterion"]: c for c in old.get("acceptance", [])} if old else {}
+        requested_checks = job.get("acceptance", [])
+        validate_contract(requested_checks, state)
+        for check in requested_checks:
+            previous = criteria.get(check["criterion"])
+            if previous and previous != check:
+                raise WorkflowError("Use a distinct label when adding a new acceptance scope.")
+            criteria[check["criterion"]] = check
+        if criteria:
+            item["acceptance"] = list(criteria.values())
+        requested = job.get("resources", {})
+        previous = old.get("resources", {}) if old else {}
+        checked_files = {name for check in criteria.values() for name in check["files"]}
+        if previous or any(requested.values()) or checked_files:
+            item["resources"] = combine_resources(state["workspace"], previous, requested, checked_files)
         planned[item["id"]] = item
         named[name] = item["id"]
 
@@ -49,15 +72,18 @@ def plan_jobs(state, jobs, live=False):
         if old and item != old:
             item["revision"] = old.get("revision", 0) + 1
 
-    replacements = {t["supersedes"]: t["id"] for t in planned.values() if t["id"] not in by_id and "supersedes" in t}
-    if replacements:
-        for task in tasks:
-            item = planned.get(task["id"], task)
-            if item["status"] == "done" or not any(ref in replacements for ref in item["inputs"]):
+    updated_sources = replacements(t for t in planned.values() if t["id"] not in by_id)
+    if updated_sources:
+        for item in {**by_id, **planned}.values():
+            if item["status"] == "done":
                 continue
-            updated = dict(item, inputs=[replacements.get(ref, ref) for ref in item["inputs"]])
-            updated["revision"] = task.get("revision", 0) + 1
-            planned[item["id"]] = updated
+            inputs = list(dict.fromkeys(ref if ref == item.get("supersedes") else updated_sources.get(ref, ref)
+                                        for ref in item["inputs"]))
+            if inputs != item["inputs"]:
+                updated = dict(item, inputs=inputs)
+                if item["id"] in by_id:
+                    updated["revision"] = by_id[item["id"]].get("revision", 0) + 1
+                planned[item["id"]] = updated
 
     graph = {tid: t.get("inputs", []) for tid, t in {**by_id, **planned}.items()}
     check_dependencies(graph)

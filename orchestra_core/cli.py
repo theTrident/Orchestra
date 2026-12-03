@@ -10,7 +10,7 @@ from .demo import GOAL, seating_goal
 from .engine import Runner
 from .store import Store, WorkflowError
 from .terminal import Terminal
-from .watch import inspect_worker, inspection
+from .watch import evidence_view, inspect_worker, inspection
 
 PHASE = {"lead": "Lead working", "workers": "Workers running", "waiting": "Awaiting your decision", "done": "Completed"}
 
@@ -38,7 +38,7 @@ def team_options(command, dest):
 
 
 def parser():
-    p = argparse.ArgumentParser(prog="codex-work", description="Run codex-work in your project and describe a task to the lead.")
+    p = argparse.ArgumentParser(prog="orchestra", description="Run orchestra in your project and describe a task to the lead.")
     team_options(p, "prompt_workers")
     sub = p.add_subparsers(dest="cmd")
     start = sub.add_parser("start", help="Start a workflow with real provider sessions")
@@ -58,7 +58,9 @@ def parser():
     answer.add_argument("run")
     answer.add_argument("question", help="Question ID, for example Q1")
     answer.add_argument("text")
-    answer.add_argument("--remember", metavar="RULE", help="Save a preference for this workspace and backend")
+    memory = answer.add_mutually_exclusive_group()
+    memory.add_argument("--remember", metavar="RULE", help="Save a preference for this workspace and backend")
+    memory.add_argument("--remember-project", metavar="RULE", help="Save a preference for every backend in this workspace")
     more = sub.add_parser("followup", help="Give a follow-up task to the same lead session")
     more.add_argument("run")
     more.add_argument("text")
@@ -74,6 +76,10 @@ def parser():
     status.add_argument("--json", action="store_true", help="Print the full state and event history as JSON")
     handoff = sub.add_parser("report", help="Print a Markdown handoff from the saved run")
     handoff.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
+    evidence = sub.add_parser("evidence", help="Read saved deliveries, assignment conclusions or questions")
+    evidence.add_argument("references", nargs="+", metavar="REF", help="Saved record IDs such as T1, A1 or Q1")
+    evidence.add_argument("--run", help="Run ID (defaults to this workspace)")
+    evidence.add_argument("--check", action="store_true", help="Compare delivery inputs and required checks with the current workspace")
     worker = sub.add_parser("worker", help="Inspect one worker by name or task ID")
     worker.add_argument("name")
     worker.add_argument("--run", help="Run ID (defaults to this workspace)")
@@ -83,13 +89,15 @@ def parser():
 
 
 def progress(state):
+    if state.get("acceptance_status") == "incomplete" and state["phase"] == "done":
+        return "Closed with outstanding checks"
     return "Turn failed (retry available)" if state["error"] else PHASE[state["phase"]]
 
 
 def resume_command(state):
     if state["workspace"] == str(Path.cwd()):
-        return "codex-work resume"
-    return f"codex-work resume {state['id']}"
+        return "orchestra resume"
+    return f"orchestra resume {state['id']}"
 
 
 def show(state, interactive=False):
@@ -161,7 +169,7 @@ def select_run(store, args, interactive, terminal=None, provider=None):
     runs = workspace_runs(store, include_history=args.cmd == "resume" and interactive, provider=provider)
     human_status = args.cmd == "status" and not args.json
     if not runs:
-        message = f"No {provider} runs in this workspace." if provider else "No runs in this workspace. Start a task with codex-work."
+        message = f"No {provider} runs in this workspace." if provider else "No runs in this workspace. Start a task with orchestra."
         if human_status:
             print(message)
             return None
@@ -174,14 +182,15 @@ def select_run(store, args, interactive, terminal=None, provider=None):
     if human_status:
         if terminal:
             terminal.teams("Teams in this workspace", runs, progress)
-            terminal.prose("Use codex-work resume to choose a team.")
+            terminal.prose("Use orchestra resume to choose a team.")
         else:
-            print(f"Matching runs in this workspace\n{rows}\nUse codex-work resume to choose a run.")
+            print(f"Matching runs in this workspace\n{rows}\nUse orchestra resume to choose a run.")
         return None
     if args.cmd != "resume" or not interactive:
-        if args.cmd == "worker":
-            raise WorkflowError(f"Choose a run with codex-work worker NAME --run RUN_ID.\n{rows}")
-        raise WorkflowError(f"Multiple runs match. Use codex-work {args.cmd} RUN_ID.\n{rows}")
+        if args.cmd in ("worker", "evidence"):
+            selector = "NAME" if args.cmd == "worker" else "REF"
+            raise WorkflowError(f"Choose a run with orchestra {args.cmd} {selector} --run RUN_ID.\n{rows}")
+        raise WorkflowError(f"Multiple runs match. Use orchestra {args.cmd} RUN_ID.\n{rows}")
     if terminal:
         terminal.teams("Choose a team", runs, progress, numbered=True)
         terminal.prose("Enter for team 1   /quit to leave")
@@ -246,10 +255,16 @@ def interact(drive, store, state, terminal):
             continue
         if waiting:
             q = state["questions"][-1]
-            remember = None
-            if text.startswith("/remember "):
-                text = remember = text.removeprefix("/remember ").strip()
-            state = drive(answer=(q["id"], text), remember=remember)
+            if command in ("/remember", "/remember-project"):
+                text = arg.strip()
+                if not text:
+                    print(f"Use {command} RULE to answer and save a preference.")
+                    continue
+                state = drive(answer=(q["id"], text),
+                              remember_project=text if command == "/remember-project" else None,
+                              remember=text if command == "/remember" else None)
+            else:
+                state = drive(answer=(q["id"], text))
         else:
             if state["backend"] == "demo":
                 text = seating_goal(text)
@@ -352,12 +367,15 @@ def main(argv=None):
                 terminal.teams("Saved teams", runs, progress)
             else:
                 for state in runs:
-                    print(f"{state['id']}  {PHASE[state['phase']]}  {state['backend']}  {state['goals'][-1]}")
+                    print(f"{state['id']}  {progress(state)}  {state['backend']}  {state['goals'][-1]}")
             return 0
-        if args.cmd in {"resume", "status", "worker", "report"}:
+        if args.cmd in {"resume", "status", "worker", "report", "evidence"}:
             run_id = select_run(store, args, interactive, terminal, provider)
             if run_id is None:
                 return 0
+        if args.cmd == "evidence":
+            print(evidence_view(store.read(run_id), args.references, args.check))
+            return 0
         if args.cmd == "report":
             from .handoff import handoff_report
             print(handoff_report(store.read(run_id)))
@@ -402,7 +420,7 @@ def main(argv=None):
             return runner.drive(run_id, interaction=terminal.working if terminal else None, **options)
 
         if args.cmd == "answer":
-            state = drive(answer=(args.question, args.text), remember=args.remember)
+            state = drive(answer=(args.question, args.text), remember=args.remember, remember_project=args.remember_project)
         elif args.cmd == "followup":
             state = drive(followup=args.text)
         else:
@@ -413,9 +431,9 @@ def main(argv=None):
             show(state)
         return 0
     except (WorkflowError, OSError, ValueError) as exc:
-        print(f"codex-work: {exc}", file=sys.stderr)
+        print(f"orchestra: {exc}", file=sys.stderr)
         if run_id and args.cmd != "status":
-            print(f"Inspect the run with codex-work status {run_id}", file=sys.stderr)
+            print(f"Inspect the run with orchestra status {run_id}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         print("\nStopped. The run state has been saved.", file=sys.stderr)

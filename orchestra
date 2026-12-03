@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+import signal
+
+from orchestra_core.cli import main
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, interrupt)
+    signal.signal(signal.SIGHUP, interrupt)
+    raise SystemExit(main())

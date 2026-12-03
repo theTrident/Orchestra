@@ -7,7 +7,6 @@ import tempfile
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from itertools import chain
 from pathlib import Path
 
 
@@ -43,16 +42,26 @@ def write_json(path, data):
 
 class Store:
     def __init__(self, root=None):
-        default = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "tt-workflow"
-        self.root = Path(root or os.environ.get("TT_WORKFLOW_HOME") or default).expanduser().resolve()
+        configured = root or os.environ.get("ORCHESTRA_HOME") or os.environ.get("TT_WORKFLOW_HOME")
+        if configured:
+            roots = [Path(configured).expanduser().resolve()]
+        else:
+            base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state").expanduser()
+            current, previous = ((base / name).resolve() for name in ("orchestra", "tt-workflow"))
+            # Keep a legacy installation writable in place, including from its old CLI.
+            roots = [current, previous]
+            if not current.exists() and previous.is_dir() and any(previous.iterdir()):
+                roots.reverse()
+        self.root = roots[0]
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Version 1 opens every run in the root as Codex or demo.
         self.agy_runs = self.root / "antigravity"
+        self._run_roots = tuple(dict.fromkeys(path for base in roots for path in (base, base / "antigravity")))
 
     def directory(self, run_id):
         if not re.fullmatch(r"[a-f0-9]{12}", run_id):
             raise WorkflowError("Invalid run ID")
-        matches = [root / run_id for root in (self.root, self.agy_runs) if (root / run_id).is_dir()]
+        matches = [root / run_id for root in self._run_roots if (root / run_id).is_dir()]
         if not matches:
             raise WorkflowError(f"Run {run_id} was not found")
         if len(matches) > 1:
@@ -71,7 +80,7 @@ class Store:
         parent = self.agy_runs if backend == "agy" else self.root
         if parent == self.agy_runs:
             parent.mkdir(mode=0o700, exist_ok=True)
-        if any((root / run_id).exists() for root in (self.root, self.agy_runs)):
+        if any((root / run_id).exists() for root in self._run_roots):
             raise WorkflowError("The generated run ID already exists. Start the task again.")
         (parent / run_id).mkdir(mode=0o700)
         state = dict(id=run_id, backend=backend, workspace=str(workspace), sandbox=sandbox,
@@ -113,12 +122,13 @@ class Store:
 
     def runs(self, on_error=None):
         records = []
-        for path in chain(self.root.glob("*/state.json"), self.agy_runs.glob("*/state.json")):
-            try:
-                records.append(self.read(path.parent.name))
-            except WorkflowError as exc:
-                if on_error:
-                    on_error(exc)
+        for root in self._run_roots:
+            for path in root.glob("*/state.json"):
+                try:
+                    records.append(self.read(path.parent.name))
+                except WorkflowError as exc:
+                    if on_error:
+                        on_error(exc)
         return sorted(records, key=lambda s: (s["created"], s["id"]), reverse=True)
 
     @contextmanager
@@ -135,9 +145,11 @@ class Store:
         # Decisions are the source of truth. This avoids a second, separately committed preference store.
         rules = []
         for run in reversed(self.runs()):
-            if (run["workspace"], run["backend"]) != (state["workspace"], state["backend"]):
+            if run["workspace"] != state["workspace"]:
                 continue
             for question in run["questions"]:
+                if run["backend"] != state["backend"] and question.get("remember_scope") != "project":
+                    continue
                 rule = question.get("remember")
                 if rule and rule not in rules:
                     rules.append(rule)

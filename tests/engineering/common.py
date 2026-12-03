@@ -60,7 +60,7 @@ def regression_quality(workspace, starter, pairs, checks):
         green = command(workspace, args)
         detected = False
         if green.returncode == 0 and re.search(r"Ran [1-9]\d* tests?", green.stderr):
-            with tempfile.TemporaryDirectory(prefix="ttwf-regression-") as dest:
+            with tempfile.TemporaryDirectory(prefix="orchestra-regression-") as dest:
                 copy = Path(dest) / "fixture"
                 shutil.copytree(workspace, copy, ignore=shutil.ignore_patterns(".git", "__pycache__"))
                 shutil.copy2(starter / (name + ".py"), copy / (name + ".py"))
