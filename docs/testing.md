@@ -56,3 +56,20 @@ You can recheck a saved repair offline with a fresh seed.
 python3 tests/engineering_cases.py dma --check --root /path/to/dma-run --seed 904163
 python3 tests/engineering_cases.py telemetry --check --root /path/to/telemetry-run --seed 904163
 ```
+
+## WSL release verification, 3 December 2026
+
+The installed checkout at `d3795ab` passed all 374 offline tests. The extended order matrix passed another 2,048 workflows with seeds 256 through 2303. These use simulated provider replies and the production scheduler, worker pool and state store. A separate contention run scheduled 320 worker turns over files, directories and named devices without a conflicting overlap.
+
+Two signed-in Codex teams each repaired a faulty checkout, reached an operator decision, received additional field data, and used the original sessions to deliver a final artifact. The operator choices were scripted. Times include model and tool execution through the final lead response. The completed repairs and run records were checked independently with the installed release candidate.
+
+| Scenario and policy | Baseline failures | First repair on initial data | Failures on new field data before rework | Final reference checks | Protected input checks | Workflow checks | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| DMA, strict, seed 20261203 | 35/70 | 70/70 passed | 1,939/2,324 | 2,328/2,328 | 5/5 | 20/20 | 22m 05s |
+| Telemetry, hold, seed 20261204 | 35/35 | 35/35 passed | 55/151 | 155/155 | 10/10 | 20/20 | 20m 52s |
+
+The DMA CLI rejected the incomplete capture and preserved all 64 bytes. The telemetry CLI held release for 11 of 20 groups. Both saved artifacts matched fresh CLI output byte for byte. Across 24 additional seeds per scenario (722001 through 722024), the final workspaces passed 55,872 DMA reference checks and 3,720 telemetry reference checks. The grader also restores the original modules individually to confirm the new regression tests catch the old faults.
+
+Signed-in Antigravity completed the two-assignment shipping scenario with a native child agent, a worker-to-worker handoff, an operator decision and session reuse. The installed CLI also passed nine additional fault scenarios with local providers. These covered interruption before and after a session ID was recorded, a partial reply, interruption after a decision commit, and competing resumes and answers. Twelve conflicting answers produced one saved decision.
+
+Both engineering teams spent extra turns rechecking downstream work after replacing an upstream delivery. The DMA run produced 13 deliveries and telemetry produced 14. For a change followed by verification, assign the mutable output to the writer and give its file-based acceptance criteria to a subsequent read-only task.
