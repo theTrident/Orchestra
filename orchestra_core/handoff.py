@@ -3,6 +3,7 @@ from collections import defaultdict
 from textwrap import indent
 
 from .history import conclusions
+from .share import portable_text
 from .watch import plain, task_status
 
 
@@ -28,8 +29,8 @@ def handoff_report(state):
     """Return Markdown without starting sessions or reading the workspace."""
     goals = state["goals"]
     rows = ["# Workflow handoff", "",
-            f"Run {state['id']} | {state['backend']} | {state['phase']}", ""]
-    _field(rows, "Workspace", state["workspace"])
+            f"Provider {state['backend']} | Status {state['phase']}", ""]
+    _field(rows, "Workspace", ".")
     _field(rows, "Run error", state.get("error"))
     for question in sorted(state["questions"], key=lambda q: bool(q.get("answer") or q.get("superseded"))):
         status = "Open"
@@ -116,4 +117,4 @@ def handoff_report(state):
                     _field(rows, "Evidence sent", evidence)
                 _delivery(rows, "Peer reply", request.get("result"))
                 _field(rows, "Peer error", request.get("error"))
-    return "\n".join(rows).rstrip("\n")
+    return portable_text("\n".join(rows).rstrip("\n"), state)

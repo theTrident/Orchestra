@@ -19,6 +19,7 @@ user = json.loads(sys.stdin.readline())
 assert user["event"] == "user"
 _, raw = user["message"]["content"].rsplit("\nTurn context (JSON)\n", 1)
 ctx = json.loads(raw)
+assert ctx["workspace"] == "." and str(Path.cwd()) not in user["message"]["content"]
 actor = ctx.get("worker", "lead")
 memory = Path(os.environ["SHIPPING_FIXTURE_STATE"]) / actor
 if memory.exists():

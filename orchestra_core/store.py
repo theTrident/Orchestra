@@ -83,7 +83,10 @@ class Store:
             parent.mkdir(mode=0o700, exist_ok=True)
         if any((root / run_id).exists() for root in self._run_roots):
             raise WorkflowError("The generated run ID already exists. Start the task again.")
-        (parent / run_id).mkdir(mode=0o700)
+        directory = parent / run_id
+        directory.mkdir(mode=0o700)
+        # A custom state home may live inside a checkout. Protect only this run.
+        (directory / ".gitignore").write_text("*\n", encoding="utf-8")
         state = dict(id=run_id, backend=backend, workspace=str(workspace), sandbox=sandbox,
                      created=now(), updated=now(), goals=[goal.strip()], phase="lead",
                      lead={"thread": None, "status": "ready"}, workers={}, tasks=[],

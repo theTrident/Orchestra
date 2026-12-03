@@ -83,7 +83,7 @@ In a split tmux pane, prompts wrap to the available width and short windows use 
 | --- | --- |
 | Practice with a fictional task offline | `orchestra demo` |
 | Identify the installed checkout when sharing a bug report | `orchestra --version` |
-| Export the saved handoff as Markdown | `orchestra report > handoff.md` |
+| Export the handoff with portable file references | `orchestra report > handoff.md` |
 | Check progress from another pane in the same directory | `orchestra status` |
 | Answer a pending decision or give a saved team its next task | `orchestra resume` |
 
@@ -111,6 +111,8 @@ orchestra start 'Review the sample in this directory and report your findings' \
 ```
 
 All sessions use the directory specified by `--workspace`. It defaults to the directory where you start the launcher. With Codex, the launcher inherits the Codex sandbox configuration. Pass `--sandbox workspace-write` for a task that needs to modify the workspace. The runner looks for `codex` on `PATH`. You can set `ORCHESTRA_CODEX_BIN` to a specific executable. Sign-in and workspace access belong to the machine running the launcher.
+
+Orchestra identifies the workspace as `.` in prompts to both providers. File resources in assignments and recalled tasks use paths relative to that directory. Task text and previously recorded evidence are passed through as written. The CLI runs in the actual workspace and can see its path through its own environment or tools.
 
 Each run creates one lead session. Each worker name maps to a Codex thread ID or an Antigravity conversation ID. Automatic teams can run four workers concurrently. A job can depend on a sibling from the first dispatch or gain a dependency during execution. It receives the full upstream delivery. A completed delivery stays in the history when a revised check is needed.
 
@@ -185,6 +187,8 @@ The Antigravity adapter uses the installed `agy` binary, or the executable selec
 The adapter requests the native Antigravity terminal sandbox and honors its permission settings. Antigravity CLI 1.5.22 has no equivalent guarantee for the two explicit Codex `--sandbox` levels or the strict no-subagent `--solo` switch. For an Antigravity team, omit these options. Automatic mode lets the lead finish a small assignment itself. `--workers 1` requests one named worker in addition to the lead. [Antigravity CLI permissions](https://antigravity.google/docs/cli-permissions)
 
 To verify the backend on a signed-in machine, run `python3 tests/test_agy_workflow.py --live`. A fictional shipping team checks an order with a native child, sends a count to the packing worker, asks the operator for a carton size, and reuses its sessions after a late delivery. The ordinary offline test suite exercises the same workflow and a provider outage using a local fixture.
+
+For a public issue or discussion, start with `orchestra report`. Its Markdown uses workspace-relative file references and masks recognized machine paths and local endpoints. Review the report for confidential project names, credentials and operator-provided text before sharing. `status --json`, `evidence`, terminal transcripts and the run directory contain local diagnostic data. New run directories include a Git ignore file to keep them out of an ordinary `git add`.
 
 The handoff report draws on a file-based coordination workflow that separates assignments, worker reports and operator decisions. `orchestra report [RUN_ID]` generates one Markdown document from the saved state. It links task IDs to their inputs and replacements, preserves the evidence from earlier deliveries, and puts the latest assignment first. It works on first-version runs and during active work. For parallel edits the lead asks workers to own distinct components and name the checks behind their deliveries.
 

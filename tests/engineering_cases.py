@@ -10,7 +10,7 @@ import tempfile
 from pathlib import Path
 
 from engineering import native
-from engineering.common import Checks, command, read, sha, write
+from engineering.common import Checks, command, prepare_output_directory, read, sha, write
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
@@ -165,7 +165,7 @@ def main():
         raise SystemExit(int(any(g["failures"] for g in result.values())))
     if root.exists() and any(root.iterdir()):
         p.error("A new run requires an empty directory")
-    root.mkdir(parents=True,exist_ok=True)
+    prepare_output_directory(root, temporary=args.root is None)
     print("Acceptance directory",root,flush=True)
     workspace=initialize(spec,root)
     report={"case":args.case,"seed":args.seed,"rechecks":[]}

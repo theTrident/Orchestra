@@ -6,6 +6,8 @@ python3 -m unittest discover -s tests -q
 
 To compare a single worker, parallel commands and cross-session collaboration, run `python3 tests/worker_benchmark.py`. The [worker timing review](worker-timing.md) includes cold Faiss runs and individual measurements.
 
+Before publishing, stage the intended files and run `python3 -B tests/test_public_source.py`. It checks tracked content for machine-specific paths, local network identifiers, private keys and raw run snapshots, including staged content that differs from the working copy. The same check runs in the offline suite. After committing, run `python3 -B tests/test_public_source.py --range origin/main..HEAD` against the current upstream reference before pushing. It checks introduced file versions, commit messages and author metadata, including content removed by a later commit. Findings list the affected location and category.
+
 The offline suite uses fictional data. Its 256 order variants cover supplier counts, dependency order, filtering, rework, joins, delegated decisions, and operator input. Some inject failures. Other tests cover the terminal interface, competing drivers, duplicate answers, recovery, preference isolation, and the Codex JSONL protocol.
 
 For a larger pre-release run, use additional order seeds. Each seed drives the real scheduler and state store in a fresh workspace with simulated workers. A failure reports the seed so it can be replayed with `--first SEED --count 1`.
@@ -47,6 +49,8 @@ Each exercise creates a temporary Git workspace and keeps its own run history. F
 | `telemetry` | Fix shard ingestion and release gating. Select the latest attempts and revisions, pair matching seeds, and compute P50 and P95. Choose `hold` to block on insufficient coverage or `warn` to allow release with a warning. | Build the reference from the execution histories that generated the logs. Check reordered, duplicated, and newly sharded inputs against the CLI and `artifacts/release.json`. |
 
 Pass `--batch` to use the scenario's simulated operator decision. The printed run directory contains the repaired `workspace/`, baseline failures, session state, `transcript.log`, and `report.json`. The first-stage repair is saved in `predecision-probe/workspace/`. Its results on the later field data are in `field-before-rework.json`.
+
+For sharing, use reviewed summaries and keep transcripts and session IDs local. The engineering and worker benchmark scripts add a Git ignore rule when they create a new output directory. If you select an existing output directory, its Git rules still apply.
 
 Acceptance checks verify overlapping worker execution, the two upstream deliveries to QA, resumption after the operator's answer, and hashes of protected inputs. The harness restores each original module in a separate copy to check that the new regression detects the old defect. In the DMA scenario, `native-qa.json` records the parent and child thread IDs reported by Codex for offline verification. [Codex thread listing](https://learn.chatgpt.com/docs/app-server#list-threads)
 

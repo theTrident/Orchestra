@@ -1,11 +1,12 @@
 """Self-checks on the fixtures and independent grading logic; no model calls."""
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from engineering import dma, telemetry, native
-from engineering.common import read, sha, write
+from engineering.common import prepare_output_directory, read, sha, write
 from engineering_cases import integrity, judge, workflow_path
 
 
@@ -97,6 +98,21 @@ class TelemetryJudge(unittest.TestCase):
 
 
 class Verifier(unittest.TestCase):
+    def test_git_ignores_only_output_directories_created_by_the_harness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+            rules = checkout / ".gitignore"
+            rules.write_text("*.cache\n")
+            temporary = Path(tempfile.mkdtemp(dir=checkout))
+            for directory, allocated in [(checkout, False), (checkout / "new", False), (temporary, True)]:
+                prepare_output_directory(directory, temporary=allocated)
+                (directory / "transcript.log").touch()
+            self.assertEqual(rules.read_text(), "*.cache\n")
+            subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+            staged = subprocess.check_output(["git", "ls-files"], cwd=checkout, text=True)
+            self.assertEqual(staged.splitlines(), [".gitignore", "transcript.log"])
+
     def test_native_receipt_must_name_a_distinct_child_of_this_worker(self):
         proof = dict(method="thread/list", parent="qa", children=[dict(id="child", parent="qa")])
         self.assertTrue(native.verified(proof, "qa"))

@@ -41,9 +41,6 @@ def codex_bin():
     binary = shutil.which("codex")
     if binary:
         return binary
-    shared = Path("/tools/codex/0.148.0/codex")
-    if os.access(shared, os.X_OK):
-        return str(shared)
     raise WorkflowError("Codex was not found. Set ORCHESTRA_CODEX_BIN or run orchestra demo for the offline example.")
 
 
@@ -52,6 +49,29 @@ def signal_group(process, signum):
         os.killpg(process.pid, signum)
     except ProcessLookupError:
         pass
+
+
+def _prompt_context(context):
+    """Present scheduler-owned paths relative to the provider process's working directory."""
+    workspace = context["workspace"]
+
+    def resource_name(name):
+        if not os.path.isabs(name):
+            return name
+        relative = os.path.relpath(name, workspace)
+        # Keep a file distinct from a named resource or command-line option.
+        return "./" + relative if relative.startswith(("@", "-")) else relative
+
+    def with_relative_resources(record):
+        if "resources" not in record:
+            return record
+        resources = {mode: [resource_name(name) for name in names] for mode, names in record["resources"].items()}
+        return dict(record, resources=resources)
+
+    visible = dict(with_relative_resources(context), workspace=".")
+    if "recalled" in context:
+        visible["recalled"] = {ref: with_relative_resources(record) for ref, record in context["recalled"].items()}
+    return visible
 
 
 class CLIBackend:
@@ -78,7 +98,9 @@ class CLIBackend:
     def turn(self, role, thread, context, notify):
         schema = LEAD if role == "lead" else WORKER
         guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
-        prompt = f"orchestra role={role}\n" + guide + "\n\nTurn context (JSON)\n" + json.dumps(context, ensure_ascii=False)
+        guide += "\nUse workspace-relative file references in findings and handoffs. Include machine-specific paths or host details only when the operator asks for them."
+        payload = json.dumps(_prompt_context(context), ensure_ascii=False)
+        prompt = f"orchestra role={role}\n{guide}\n\nTurn context (JSON)\n{payload}"
         with tempfile.TemporaryDirectory(prefix="orchestra-schema-") as temp, tempfile.TemporaryFile() as errors:
             path = Path(temp) / "reply.json"
             path.write_text(json.dumps(schema), encoding="utf-8")

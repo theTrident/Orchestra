@@ -89,3 +89,67 @@ class Handoff(unittest.TestCase):
         self.assertIn("Verified\n      command", report)
         self.assertNotIn("\x1b", report)
         self.assertNotIn("\x07", report)
+
+    def test_shared_report_keeps_project_references_and_anonymizes_local_evidence(self):
+        from unittest.mock import patch
+
+        workspace = Path("/", "home", "example-user", "checkout with spaces")
+        outside = workspace.parent / "another-project" / "private-notes.md"
+        source = workspace / "src" / "sample.cc"
+        address = ".".join(map(str, (10, 23, 45, 67)))
+        host = "example-build-box"
+        native = "example-child-id"
+        run = "aa0000bb1111"
+        thread = "example-lead-id"
+        worker = "example-worker-id"
+        state = dict(id=run, workspace=str(workspace), backend="codex", phase="workers",
+                     lead=dict(thread=thread), workers={"review": dict(thread=worker)},
+                     goals=[f"Inspect [sample]({source}:17) as {host}. See {run}."], questions=[],
+                     events=[dict(kind="subagent", detail={"receiver_thread_ids": [native]})],
+                     tasks=[dict(id="T1", worker="review", status="ready", instruction=f"Read '{outside}'",
+                                 inputs=[], resources={"read": [str(source)], "write": [str(outside)]},
+                                 checkpoint=result(f"Checked {source.as_uri()}", f"Threads {thread}, {worker}, {native}"))],
+                     dispatch_waits={"T1": dict(reason=f"waiting for {outside}", since="2000-01-01T00:00:00Z")},
+                     operator_messages=[dict(id="M1", text="Use `/status` and ./tools/check from this checkout")],
+                     queued_tasks=[f"Contact git@{host} and https://{address}:8080/private-report",
+                                   'Inspect USER="imported user" HOSTNAME=imported-builder'],
+                     error=f"{address} failed. See https://github.com/example/project/issues/2. "
+                           + "scp privatebox:/work/output/a.py . and ssh privatebox on privatebox." + "internal")
+        original = copy.deepcopy(state)
+        with patch("orchestra_core.share.socket.gethostname", return_value=host):
+            report = handoff_report(state)
+        self.assertEqual(original, state)
+        for private in (str(workspace), "example-user", "another-project", str(outside), host,
+                        address, "private-report", "privatebox", "imported user", "imported-builder", run, thread, worker, native):
+            self.assertNotIn(private, report)
+        for public in ("./src/sample.cc:17", "./src/sample.cc", "Workspace — .", "[local path]",
+                       "[local endpoint]", "https://github.com/example/project/issues/2", "`/status`", "./tools/check"):
+            self.assertIn(public, report)
+
+    def test_paths_survive_workspace_moves_across_windows_wsl_and_macos(self):
+        from pathlib import PurePosixPath, PureWindowsPath
+
+        windows = PureWindowsPath("D:/", "Users", "Example User", "checkout")
+        wsl = PurePosixPath("/mnt", "d", *windows.parts[1:])
+        mac = PurePosixPath("/", "Users", "Example User", "checkout")
+        for workspace, alias in ((windows, wsl), (wsl, windows), (mac, mac)):
+            with self.subTest(workspace=workspace):
+                external = alias.parent / "private" / "output"
+                file = alias / "sub" / "example.py"
+                state = dict(id="fixture-id", workspace=str(workspace), backend="codex", phase="done",
+                             goals=["Inspect the sample"], questions=[], tasks=[],
+                             result=f'{file}:9\n"{external}"\n{file.as_uri()}\n{external}\n{alias / ".." / "sibling"}')
+                text = handoff_report(state)
+                self.assertIn("./sub/example.py:9", text)
+                for marker in ("Example User", "private", "sibling", "file://", str(workspace), str(alias)):
+                    self.assertNotIn(marker, text)
+
+    def test_root_workspace_does_not_publish_external_layout(self):
+        from pathlib import PureWindowsPath
+
+        path = Path("/", "home", "example-user", "note")
+        drive_path = PureWindowsPath("Q:/", "Users", "example-user", "note")
+        for workspace, file in (("/", path), ("Q:/", drive_path)):
+            state = dict(id="fixture-id", workspace=workspace, backend="demo", phase="done",
+                         goals=[str(file)], questions=[], tasks=[])
+            self.assertNotIn("example-user", handoff_report(state))

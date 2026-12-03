@@ -10,6 +10,18 @@ import tempfile
 from pathlib import Path
 
 
+def prepare_output_directory(directory, *, temporary):
+    """Ignore raw diagnostics in directories created by the harness."""
+    if not temporary:
+        try:
+            directory.mkdir(parents=True)
+        except FileExistsError:
+            if directory.is_dir():
+                return
+            raise
+    (directory / ".gitignore").write_text("*\n", encoding="utf-8")
+
+
 def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")

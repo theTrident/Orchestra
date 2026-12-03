@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from engineering.common import prepare_output_directory
 from fixtures.workflow_shard import receipt
 from orchestra_core.backend import Codex
 from orchestra_core.demo import action, job, result
@@ -175,7 +176,7 @@ def main():
     if args.repeats < 1 or any(len(items) != len(set(items)) for items in (args.cases, args.modes)):
         parser.error("Use a positive repetition count and distinct modes and cases")
     folder = (args.out or Path(tempfile.mkdtemp(prefix="orchestra-benchmark-"))).resolve()
-    folder.mkdir(parents=True, exist_ok=True)
+    prepare_output_directory(folder, temporary=args.out is None)
     print("Results", folder, flush=True)
     failed = 0
     with (folder / "samples.jsonl").open("x") as log:

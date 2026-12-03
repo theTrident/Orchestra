@@ -83,6 +83,35 @@ class Adapter(unittest.TestCase):
         self.assertIn(("thread","thread-fixture"), self.events)
         self.assertTrue(any(k=="subagent" and v["receiver_thread_ids"]==["child-1"] for k,v in self.events))
 
+    def test_workspace_and_resource_paths_in_new_and_resumed_prompts(self):
+        work = self.root / "sample checkout"
+        work.mkdir()
+        source = work / "@manifest"
+        source.write_text("project data")
+        external = self.root / "sibling input"
+        external.write_text("shared data")
+        resources = dict(read=[str(source), "@device", str(external)], write=[str(work)])
+        context = dict(workspace=str(work), instruction="Keep the literal $HOME.", sandbox="read-only")
+        for role, thread in (("worker", None), ("lead", "thread-fixture")):
+            with self.subTest(role=role):
+                data = dict(context, resources=resources) if role == "worker" else dict(
+                    context, recalled={"T1": dict(resources=resources), "A1": dict(goal="Earlier task")})
+                before = json.dumps(data)
+                self.backend.turn(role, thread, data, lambda *_: None)
+                _, prompt, _, cwd = json.loads(self.trace.read_text().splitlines()[-1])
+                self.assertEqual(json.dumps(data), before)
+                self.assertEqual(Path(cwd), work)
+                self.assertNotIn(str(work), prompt)
+                visible = json.loads(prompt.split("Turn context (JSON)\n", 1)[1])
+                self.assertEqual(visible["workspace"], ".")
+                self.assertEqual(visible["instruction"], context["instruction"])
+                claims = (visible if role == "worker" else visible["recalled"]["T1"])["resources"]
+                project_file, device, sibling = claims["read"]
+                self.assertEqual((project_file, device, sibling), ("./@manifest", "@device", "../sibling input"))
+                self.assertEqual((work / project_file).read_text(), "project data")
+                self.assertEqual((work / sibling).read_text(), "shared data")
+                self.assertEqual(claims["write"], ["."])
+
     def test_nonzero_provider_error_is_visible(self):
         with patch.dict(os.environ, ORCHESTRA_TEST_STUB="exit"), self.assertRaisesRegex(WorkflowError,"provider unavailable"):
             self.call()

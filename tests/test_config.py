@@ -1,6 +1,7 @@
 """Keep independently installed Orchestra and legacy commands on compatible state."""
 import os
 import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ from orchestra_core.antigravity import agy_bin
 from orchestra_core.backend import codex_bin
 from orchestra_core.demo import GOAL
 from orchestra_core.engine import Runner
-from orchestra_core.store import Store
+from orchestra_core.store import Store, WorkflowError
 
 
 class Configuration(unittest.TestCase):
@@ -51,6 +52,40 @@ class Configuration(unittest.TestCase):
         self.assertEqual(legacy.read(old_run)["phase"], "done")
         self.assertFalse((current.root / old_run).exists())
         self.assertEqual(default.directory(old_agy), legacy.agy_runs / old_agy)
+
+    def test_custom_run_home_keeps_new_raw_records_out_of_git(self):
+        checkout = self.base / "checkout"
+        checkout.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+        store = Store(checkout / "custom-state")
+        save = store.save
+
+        def first_save(state):
+            record = store.directory(state["id"]) / "state.json"
+            self.assertFalse(record.exists())
+            subprocess.run(["git", "check-ignore", "-q", str(record)], cwd=checkout, check=True)
+            save(state)
+
+        with patch.object(store, "save", side_effect=first_save):
+            for backend in ("codex", "agy"):
+                run = store.create("Verify a receipt", checkout, backend)
+                store.trace(run, "verify", {"text": "A private diagnostic"})
+                self.assertEqual(store.read(run)["backend"], backend)
+        (store.root / "keep.txt").touch()
+        (checkout / "source.py").touch()
+        subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+        staged = subprocess.check_output(["git", "ls-files"], cwd=checkout, text=True)
+        self.assertEqual(staged.splitlines(), ["custom-state/keep.txt", "source.py"])
+
+    def test_unconfigured_codex_uses_only_the_search_path(self):
+        binary = self.base / "codex"
+        binary.touch(mode=0o700)
+        with patch.dict(os.environ, PATH=str(self.base)):
+            self.assertEqual(codex_bin(), str(binary))
+            binary.unlink()
+            # Even a machine with other globally executable installations must honor PATH.
+            with patch("os.access", return_value=True), self.assertRaisesRegex(WorkflowError, "Codex was not found"):
+                codex_bin()
 
     def test_new_provider_options_override_legacy_settings(self):
         older, current = shutil.which("true"), shutil.which("false")
