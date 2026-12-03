@@ -121,3 +121,6 @@ class Verifier(unittest.TestCase):
         state = dict(tasks=[], workers={}, lead={"thread":"123"}, events=[], questions=[], phase="done")
         result = workflow_path(state, "dma", roles)
         self.assertGreaterEqual(result["failures"], 4)
+        self.assertEqual(result["counts"]["accepted_assignment"]["passed"], 1)
+        state["acceptance_status"] = "incomplete"
+        self.assertEqual(workflow_path(state, "dma", roles)["counts"]["accepted_assignment"]["failed"], 1)

@@ -38,8 +38,8 @@ CASES = {
 
 
 def check(state, name):
-    if state["phase"] != "done" or state["error"]:
-        raise AssertionError(f"Run did not finish: {state['phase']}, {state['error']}")
+    if state["phase"] != "done" or state["error"] or state.get("acceptance_status") == "incomplete":
+        raise AssertionError(f"Run did not pass: {state['phase']}, {state['error'] or state.get('result')}")
     tasks = state["tasks"]
     workers = state["workers"]
     assert all(t["status"] == "done" for t in tasks)

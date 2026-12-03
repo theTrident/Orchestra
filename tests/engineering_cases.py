@@ -65,6 +65,8 @@ def workflow_path(state, case, roles, receipt=None):
     checks.check("resume_after_operator", bool(set(by[second]) & before and set(by[second])-before and
                  set(by[verifier]) & before and set(by[verifier])-before), str(before))
     checks.check("operator_decision", any(q["answer"] for q in state["questions"]) and state["phase"]=="done", str(state["phase"]))
+    checks.check("accepted_assignment", state["phase"] == "done" and not state.get("error")
+                 and state.get("acceptance_status") != "incomplete", state.get("result", ""))
     if case == "dma":
         parent = state["workers"].get(verifier, {}).get("thread")
         checks.check("nested_qa", native.verified(receipt, parent), f"missing verified child of {parent}")
