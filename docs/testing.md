@@ -8,6 +8,12 @@ To compare a single worker, parallel commands and cross-session collaboration, r
 
 The offline suite uses fictional data. Its 256 order variants cover supplier counts, dependency order, filtering, rework, joins, delegated decisions, and operator input. Some inject failures. Other tests cover the terminal interface, competing drivers, duplicate answers, recovery, preference isolation, and the Codex JSONL protocol.
 
+For a larger pre-release run, use additional order seeds. Each seed drives the real scheduler and state store in a fresh workspace with simulated workers. A failure reports the seed so it can be replayed with `--first SEED --count 1`.
+
+```bash
+python3 tests/release_matrix.py --first 256 --count 2048
+```
+
 With tmux installed, `python3 tests/tmux_smoke.py` checks the activity view, answers a decision in a 40-column by 14-row pane, and resumes the same lead and three workers. A file-controlled worker also exercises the elapsed display during a resize.
 
 The following scenarios use a signed-in Codex instance, an isolated temporary workspace, a read-only sandbox, and predetermined operator answers.

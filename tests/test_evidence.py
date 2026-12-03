@@ -1,6 +1,7 @@
 """Exercise acceptance against changed inputs, persisted handoffs and explicit rechecks."""
 import hashlib
 import os
+import random
 import subprocess
 import tempfile
 import unittest
@@ -160,6 +161,40 @@ class Evidence(unittest.TestCase):
         issues = review_issues(state)
         self.assertEqual(set(issues), {"T2", "T3"})
         self.assertIn("T4", issues["T3"][0])
+
+    def test_random_peer_and_input_graphs_match_independent_reachability(self):
+        state = self.store.read(self.run_id)
+        for seed in range(256):
+            with self.subTest(seed=seed):
+                rng = random.Random(seed)
+                ids = [f"T{i+1}" for i in range(rng.randrange(5, 26))]
+                failed = rng.choice(ids)
+                edges = {tid: set() for tid in ids}
+                tasks, peers = [], []
+                for index, tid in enumerate(ids):
+                    inputs = rng.sample(ids[:index], rng.randrange(min(index, 3) + 1))
+                    edges[tid].update(inputs)
+                    tasks.append(dict(id=tid, status="done", inputs=inputs,
+                                      acceptance=[criterion("Missing check")] if tid == failed else []))
+                    for source in rng.sample(ids, rng.randrange(3)):
+                        if source != tid:
+                            peers.append(dict(id=f"P{len(peers)+1}", requester=tid, target_task=source,
+                                              status="done", source_revision=0))
+                            edges[tid].add(source)
+                # Ask independently, for each consumer, whether any path leads to the failed check.
+                def depends_on_failure(tid):
+                    pending, visited = [tid], set()
+                    while pending:
+                        node = pending.pop()
+                        if node == failed:
+                            return True
+                        if node not in visited:
+                            visited.add(node)
+                            pending.extend(edges[node] - visited)
+                    return False
+                affected = {tid for tid in ids if depends_on_failure(tid)}
+                state.update(tasks=tasks, peer_requests=peers)
+                self.assertEqual(set(review_issues(state)), affected)
 
     def test_reciprocal_peer_receipts_propagate_a_changed_source_without_scheduling_cycles(self):
         class Model:
