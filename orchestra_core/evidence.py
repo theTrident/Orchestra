@@ -4,9 +4,13 @@ import os
 import stat
 import subprocess
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .store import WorkflowError
+
+
+HASH_CHUNK_SIZE = 1024 * 1024
 
 
 def _parts(name):
@@ -49,28 +53,42 @@ def _file_version(root, name):
             if not stat.S_ISREG(before.st_mode):
                 raise WorkflowError(f"Acceptance input must be a regular file: {name}")
             digest = hashlib.sha256()
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            for chunk in iter(lambda: stream.read(HASH_CHUNK_SIZE), b""):
                 digest.update(chunk)
             after = os.fstat(file_fd)
             if (before.st_size, before.st_ctime_ns) != (after.st_size, after.st_ctime_ns):
                 raise WorkflowError(f"Acceptance input changed while hashing: {name}")
-            return digest.hexdigest()
+            return digest.hexdigest(), after.st_size
     except FileNotFoundError:
-        return "missing"
+        return "missing", 0
     finally:
         os.close(fd)
 
 
+def _read_versions(workspace, names, versions):
+    def measure(name):
+        try:
+            return _file_version(workspace, name)
+        except (OSError, WorkflowError):
+            return None, 0
+
+    pending = list(dict.fromkeys(name for name in names if name not in versions))
+    for index, name in enumerate(pending):
+        versions[name], size = measure(name)
+        # Small receipt files are cheaper to hash inline. Only fan out after
+        # measuring a large file and when at least two independent inputs remain.
+        if size >= HASH_CHUNK_SIZE and len(pending) - index > 2:
+            remaining = pending[index + 1:]
+            with ThreadPoolExecutor(max_workers=min(4, len(remaining))) as pool:
+                for path, (version, _) in zip(remaining, pool.map(measure, remaining)):
+                    versions[path] = version
+            break
+
+
 def snapshot(criteria, state):
-    files = {}
     answers = {q["id"]: q.get("answer") for q in state["questions"]}
-    for check in criteria:
-        for name in check["files"]:
-            if name not in files:
-                try:
-                    files[name] = _file_version(state["workspace"], name)
-                except (OSError, WorkflowError):
-                    files[name] = None
+    files = {}
+    _read_versions(state["workspace"], (name for check in criteria for name in check["files"]), files)
     return files, answers
 
 
@@ -123,15 +141,11 @@ def _check_receipt(check, receipt, versions, answers, workspace):
     reasons = []
     if receipt.get("unstable"):
         reasons.append(f"{label}: inputs changed during the check.")
+    _read_versions(workspace, (name for name in check["files"] if name not in receipt.get("unavailable", [])), versions)
     for name in check["files"]:
         if name in receipt.get("unavailable", []):
             reasons.append(f"{label}: could not verify file {name} during the check.")
             continue
-        if name not in versions:
-            try:
-                versions[name] = _file_version(workspace, name)
-            except (WorkflowError, OSError):
-                versions[name] = None
         if versions[name] is None or receipt["files"].get(name) != versions[name]:
             reasons.append(f"{label}: file {name} changed or cannot be checked.")
     for qid in check["decisions"]:

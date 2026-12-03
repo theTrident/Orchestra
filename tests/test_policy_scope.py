@@ -4,8 +4,9 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from orchestra_core.demo import action
+from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.store import Store, WorkflowError
 
@@ -59,6 +60,38 @@ class PolicyScope(unittest.TestCase):
             with self.subTest(qid=qid, options=options), self.assertRaises(WorkflowError):
                 Runner(self.store, backend=self.agent).drive(run, answer=(qid, "Teal"), **options)
             self.assertEqual(self.store.read(run), original)
+
+    def test_external_preference_change_reaches_next_worker_without_reading_unchanged_history(self):
+        decision = self.begin("agy")
+        unchanged = self.store.create("Older job", self.work, "codex")
+        active = self.store.create("Inspect source data", self.work, "codex", team_size=2)
+        external = Store(self.store.root)
+        observed = []
+
+        class Readers:
+            def turn(self, role, thread, ctx, notify):
+                observed.append((ctx.get("worker", "lead"), ctx["preferences"]))
+                if role == "worker":
+                    if ctx["worker"] == "first":
+                        Runner(external, backend=DecisionAgent()).drive(
+                            decision, answer=("Q1", "Keep raw data"), remember_project="Keep raw data")
+                    return result("Inspection complete")
+                if not ctx["tasks"]:
+                    return action("delegate", "Read in sequence", [job("first", "Read"), job("second", "Verify", "@first")])
+                return action("finish", "Readings verified")
+
+        with patch.object(self.store, "read", wraps=self.store.read) as reads:
+            state = Runner(self.store, backend=Readers()).drive(active)
+            self.assertEqual([call.args for call in reads.call_args_list].count((unchanged,)), 1)
+        self.assertEqual(observed, [("lead", []), ("first", []), ("second", ["Keep raw data"]),
+                                    ("lead", ["Keep raw data"])])
+        collision = self.store.root / decision
+        collision.mkdir()
+        self.assertEqual(self.store.preferences(state), [])
+        collision.rmdir()
+        self.assertEqual(self.store.preferences(state), ["Keep raw data"])
+        external.directory(decision).rename(self.work / "archived")
+        self.assertEqual(self.store.preferences(state), [])
 
     def test_script_and_interactive_entry_points(self):
         env = dict(os.environ, ORCHESTRA_HOME=str(self.store.root))

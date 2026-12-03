@@ -23,12 +23,50 @@ class Recovery(unittest.TestCase):
 
     def test_wait_and_resume_never_dispatch_again(self):
         waiting = self.drive()
+        self.assertEqual([e["affected"] for e in waiting["events"] if e["kind"] == "delegate"], [["T1", "T2", "T3"]])
+        self.assertEqual(waiting["tasks"][2]["inputs"], ["T1", "T2"])
         self.assertEqual(self.drive(), waiting)
         old_threads = copy.deepcopy(waiting["workers"])
         done = self.drive(answer=("Q1", "budget"))
         self.assertEqual(done["workers"], old_threads)
         self.assertEqual(self.drive(), done)
         self.assertIn("Teal", done["result"])
+
+    def test_previously_staged_demo_resumes_after_each_pair_of_quotes(self):
+        class Legacy(Demo):
+            def turn(self, role, thread, ctx, notify):
+                reply = super().turn(role, thread, ctx, notify)
+                if role == "lead":
+                    current = [t for t in ctx["tasks"] if t["assignment"] == len(ctx["goals"])]
+                    if not current:
+                        reply["jobs"] = reply["jobs"][:2]
+                    elif len(current) == 2:
+                        raise WorkflowError("Interrupted after the two quotes")
+                return reply
+        for update in ({}, {"followup": "Check both venues for 125 guests."}):
+            with self.assertRaisesRegex(WorkflowError, "after the two quotes"):
+                Runner(self.store, backend=Legacy()).drive(self.run, **update)
+            saved = self.store.read(self.run)
+            resumed = self.drive(retry=True)
+            self.assertEqual(resumed["tasks"][:-1], saved["tasks"])
+            self.assertEqual(resumed["tasks"][-1]["inputs"], [t["id"] for t in saved["tasks"][-2:]])
+            if update:
+                self.assertEqual(resumed["workers"], saved["workers"])
+                self.assertIn("Teal Hall is short by 25 seats", resumed["result"])
+                self.assertIn("Orange Hall has 15 spare seats", resumed["result"])
+            else:
+                self.assertEqual(resumed["phase"], "waiting")
+                self.assertIn("Orange Hall", self.drive(answer=("Q1", "2"))["result"])
+
+    def test_saved_two_worker_demo_stages_the_shared_analyst(self):
+        self.run = self.store.create(GOAL, self.temp.name, "demo", team_size=2)
+        waiting = self.drive()
+        self.assertEqual([e["affected"] for e in waiting["events"] if e["kind"] == "delegate"], [["T1", "T2"], ["T3"]])
+        self.drive(answer=("Q1", "1"))
+        final = self.drive(followup="Check both venues for 125 guests.")
+        self.assertEqual(final["workers"], waiting["workers"])
+        self.assertEqual(final["tasks"][-1]["inputs"], ["T5", "T6"])
+        self.assertIn("Orange Hall has 15 spare seats", final["result"])
 
     def test_version_one_can_only_discover_its_own_providers(self):
         agy = self.store.create("Count a fictional shipment", self.temp.name, "agy")
@@ -154,7 +192,8 @@ class Recovery(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "delivery"):
             Runner(self.store, backend=Broken()).drive(self.run)
         saved = self.store.read(self.run)
-        self.assertEqual([t["status"] for t in saved["tasks"]], ["done", "error"])
+        self.assertEqual([t["status"] for t in saved["tasks"]], ["done", "error", "ready"])
+        self.assertEqual(saved["tasks"][2]["inputs"], ["T1", "T2"])
         final = self.drive(retry=True)
         self.assertEqual(final["tasks"][0], saved["tasks"][0])
 
@@ -198,6 +237,8 @@ class Recovery(unittest.TestCase):
             self.assertEqual(state["lead"], saved["lead"])
             self.assertEqual(state["tasks"][:-3], previous["tasks"])
             latest = state["tasks"][-3:]
+            dispatch = [e["affected"] for e in state["events"][len(previous["events"]):] if e["kind"] == "delegate"]
+            self.assertEqual(dispatch, [[t["id"] for t in latest]])
             self.assertEqual(latest[2]["inputs"], [latest[0]["id"], latest[1]["id"]])
             self.assertEqual([t["assignment"] for t in latest], [len(state["goals"])]*3)
             self.assertIn(f"For {guests} {noun}:", state["result"])

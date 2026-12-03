@@ -30,17 +30,23 @@ def seating_guests(goal):
     return int(match[1]) if match else None
 
 
+def compare_venues(checks, delivered, analyst, instruction):
+    # A saved two-worker team can reuse a quote worker as its analyst in the next batch.
+    if all(check["worker"] != analyst for check in checks):
+        inputs = [t["id"] for t in delivered] if delivered else ["@" + check["worker"] for check in checks]
+        checks.append(job(analyst, instruction, *inputs))
+    return action("delegate", "Check both venues and compare their results.", checks)
+
+
 def seating_turn(role, context, guests):
     audience = f"{guests} guest" if guests == 1 else f"{guests} guests"
     if role == "lead":
         tasks = context["tasks"]
         current = [t for t in tasks if t.get("assignment") == len(context["goals"])]
-        if not current:
-            return action("delegate", "Send the new guest count to the original quote workers.",
-                          [job(t["worker"], f"Check the saved quote for {audience}", t["id"]) for t in tasks[:2]])
-        if len(current) == 2:
-            return action("delegate", "Send both capacity checks to the original analyst.",
-                          [job(tasks[2]["worker"], "Summarize both seating options", *(t["id"] for t in current))])
+        if not current or len(current) == 2:
+            checks = [] if current else [job(t["worker"], f"Check the saved quote for {audience}", t["id"])
+                                         for t in tasks[:2]]
+            return compare_venues(checks, current, tasks[2]["worker"], "Summarize both seating options")
         return action("finish", current[-1]["result"]["summary"])
     inputs = context["inputs"]
     if len(inputs) == 2:
@@ -87,13 +93,11 @@ class Demo:
         if role != "lead":
             return self.worker(context)
         tasks = context["tasks"]
-        if not tasks:
-            return action("delegate", "Check both venue quotes in parallel.",
-                          [job("Teal", "Verify the price and seats at Teal Hall"),
-                           job("Orange", "Verify the price and seats at Orange Hall")])
-        if len(tasks) == 2:
-            return action("delegate", "Send both quotes to the analyst.",
-                          [job("analysis", "Compare cost and capacity", tasks[0]["id"], tasks[1]["id"])])
+        if not tasks or len(tasks) == 2:
+            checks = [] if tasks else [job("Teal", "Verify the price and seats at Teal Hall"),
+                                       job("Orange", "Verify the price and seats at Orange Hall")]
+            analyst = (tasks or checks)[0]["worker"] if context.get("team_size") == 2 else "analysis"
+            return compare_venues(checks, tasks, analyst, "Compare cost and capacity")
         if len(tasks) == 3:
             venue = venue_choice(context)
             if venue is None:

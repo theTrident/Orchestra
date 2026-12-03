@@ -26,7 +26,7 @@ def write_json(path, data):
     fd, temp = tempfile.mkstemp(prefix=".save-", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
@@ -57,6 +57,7 @@ class Store:
         # Version 1 opens every run in the root as Codex or demo.
         self.agy_runs = self.root / "antigravity"
         self._run_roots = tuple(dict.fromkeys(path for base in roots for path in (base, base / "antigravity")))
+        self._preference_cache = {}
 
     def directory(self, run_id):
         if not re.fullmatch(r"[a-f0-9]{12}", run_id):
@@ -142,15 +143,37 @@ class Store:
             yield stream
 
     def preferences(self, state):
-        # Decisions are the source of truth. This avoids a second, separately committed preference store.
-        rules = []
-        for run in reversed(self.runs()):
-            if run["workspace"] != state["workspace"]:
+        # Discover legacy snapshots and other drivers' changes on every turn. Only parse changed files.
+        directories = {}
+        for root in self._run_roots:
+            for folder in root.glob("*"):
+                if folder.is_dir():
+                    # As with read(), an ID in two roots is ambiguous even if one directory is empty.
+                    directories[folder.name] = None if folder.name in directories else folder
+        refreshed = {}
+        matches = []
+        for run_id, directory in directories.items():
+            if directory is None:
                 continue
-            for question in run["questions"]:
-                if run["backend"] != state["backend"] and question.get("remember_scope") != "project":
-                    continue
-                rule = question.get("remember")
-                if rule and rule not in rules:
+            try:
+                path = directory / "state.json"
+                info = path.stat()
+                version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                entry = self._preference_cache.get(path)
+                if entry is None or entry[0] != version:
+                    run = self.read(run_id)
+                    saved = [(q["remember"], q.get("remember_scope")) for q in run["questions"] if q.get("remember")]
+                    entry = (version, run["workspace"], run["backend"], run["created"], saved)
+            except (OSError, WorkflowError):
+                continue
+            refreshed[path] = entry
+            _, workspace, backend, created, saved = entry
+            if saved and workspace == state["workspace"]:
+                matches.append((created, run_id, backend, saved))
+        self._preference_cache = refreshed
+        rules = []
+        for _, _, backend, saved_rules in sorted(matches):
+            for rule, scope in saved_rules:
+                if (scope == "project" or backend == state["backend"]) and rule not in rules:
                     rules.append(rule)
         return rules

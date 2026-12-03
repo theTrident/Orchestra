@@ -1,6 +1,6 @@
 # Worker collaboration and cold-start timing
 
-Measurements were taken on November 28, 2026. The Faiss walkthrough measures how long an operator waits for the final answer. The regression workload measures how long one designated worker takes to deliver the same checked result under different execution plans. All timings use elapsed wall-clock time.
+The November 28, 2026 Faiss walkthrough measures how long an operator waits for the final answer. The regression workload measures how long one designated worker takes to deliver the same checked result under different execution plans. All timings use elapsed wall-clock time.
 
 The standalone session finished the Faiss walkthrough first in both paired trials. On short jobs, a signed-in worker waiting for a peer delivered later in all ten matched comparisons. With scripted decisions and balanced regression shards, two workers could finish earlier than one serial worker. A single worker running parallel local commands achieved a similar improvement on those shards.
 
@@ -11,6 +11,17 @@ In automatic mode the lead can use its tools to finish a bounded task itself. `c
 When a dependency is known at dispatch, an `@worker` input passes the producer's result into the consumer's first turn. A worker that discovers the need later can save its own evidence and request the producer's delivery. The scheduler passes the recorded result as soon as it is available, including after a retry. A request for a new judgment still goes to the peer for an answer. `/status` reads the saved state and checkpoints without a model turn. [Scheduler](../orchestra_core/engine.py) and [lead instructions](../.agents/skills/orchestra/SKILL.md)
 
 On the same cold Faiss walkthrough, automatic mode took **6:46 before the change and 5:08 after it**. The earlier lead dispatched four workers and recorded four checkpoints. The revised lead completed the guide in one session. Both answers passed all six content checks, including source-verified selectors for individual C++ and Python tests. This was one old-then-new pair using the same model, effort, checkout revision, sandbox and native-subagent setting. It measures writing the guide. The execution trial below measures actually running the commands.
+
+### Scheduling a known downstream job
+
+On December 3, 2026, a scripted order audit measured the full runner call from first dispatch planning through the lead's conclusion. Each lead and worker turn had an 80 ms simulated round trip. One worker returned the count of 42 with its calculation, one independently archived three records, and one verified the count from the first worker's delivery. Archiving used an additional 160 ms. Both plans used three worker turns and produced the same final answer. Seven pairs ran locally in fresh teams, alternating which plan ran first.
+
+| Dispatch plan | Lead turns | Median elapsed (range) | Median wait from count worker's return to verifier start |
+| --- | ---: | ---: | ---: |
+| Send the verifier after the count and archive finish | 3 | 618.8 ms (610.6–620.4) | 265.8 ms |
+| Schedule the verifier in the first dispatch with `@count` | 2 | 438.1 ms (434.6–441.9) | 11.7 ms |
+
+The single dispatch removed a lead turn and let verification overlap archiving. It reduced median elapsed time by 29.2% under these simulated delays. Each trial asserted that the verifier received the count worker's calculation and that all three results reached the final answer. Provider latency and the amount of independent work determine the savings on a real assignment.
 
 ### Asking a peer versus using its recorded result
 

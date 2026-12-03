@@ -1,5 +1,6 @@
 """Exercise acceptance against changed inputs, persisted handoffs and explicit rechecks."""
 import hashlib
+import mmap
 import os
 import random
 import subprocess
@@ -377,6 +378,43 @@ class Evidence(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIsNone(snapshot([criterion("Read", [path])], state)[0][path])
         self.assertEqual(snapshot([criterion("Read", ["missing"])], state)[0], {"missing":"missing"})
+
+    def test_finish_reopens_large_receipt_inputs_after_the_lead_has_seen_them(self):
+        files = ["trace.bin", "order.txt", "release.txt", "parts/receipt.txt"]
+        (self.workspace / files[0]).write_bytes(bytes(2 * 1024 * 1024))
+        release = self.workspace / "release.txt"
+        release.write_text("10")
+        parts = self.workspace / "parts"
+        parts.mkdir()
+        (parts / "receipt.txt").write_text("Packed")
+        check = criterion("Release verified", files)
+        run = self.store.create("Check regional shipment", self.workspace, "fixture")
+        case = self
+
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "worker":
+                    return checked("Regional files inspected", check["criterion"])
+                if not ctx["tasks"]:
+                    return action("delegate", "Inspect regional inputs", [dict(job("qa", "Inspect"), acceptance=[check])])
+                if ctx.get("plan_feedback"):
+                    return action("finish_incomplete", "The inputs changed after inspection")
+                case.assertEqual(ctx["evidence_review"], {})
+                with case.data.open("r+b") as stream, mmap.mmap(stream.fileno(), 0) as mapped:
+                    mapped[:] = b"21"
+                old = release.stat()
+                replacement = case.workspace / "replacement"
+                replacement.write_text("11")
+                os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+                replacement.replace(release)
+                moved = parts.rename(case.root / "moved")
+                parts.symlink_to(moved, target_is_directory=True)
+                return action("finish", "Premature release")
+
+        state = Runner(self.store, backend=Model()).drive(run)
+        self.assertEqual(state["acceptance_status"], "incomplete")
+        for name in files[1:]:
+            self.assertIn(f"file {name} changed or cannot be checked", state["result"])
 
     def test_transitive_staleness_and_unrelated_tasks(self):
         state = self.store.read(self.run_id)
