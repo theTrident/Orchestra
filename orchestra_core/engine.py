@@ -1,5 +1,6 @@
 """Persistent orchestration of one lead and a team of reusable worker threads."""
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -12,7 +13,11 @@ from .evidence import current_source, describe_issues, record_checks, replacemen
 from .history import lead_history, recall
 from .protocol import validate_lead, validate_worker
 from .resources import resource_conflict
+from .rework import rework_reason
 from .store import StaleDraft, WorkflowError, now
+
+
+MAX_AUTOMATIC_WORKER_TURNS = 3
 
 
 def _dispatch_wait(worker, claims, busy, limit, workspace):
@@ -73,6 +78,8 @@ class Runner:
             if (expected_assignment is not None and (command in ("/lead", "/after") or not command.startswith("/"))
                     and (expected_assignment != len(state["goals"]) or state["phase"] == "done")):
                 raise StaleDraft(f"Task {expected_assignment} has finished. Your draft is ready to edit for the next task.")
+            if state.get("rework_hold") and command != "/next":
+                raise WorkflowError("Answer the rework decision first. Choose 1 to stop or 2 to continue once.")
             if command == "/after":
                 if state["phase"] == "done":
                     raise WorkflowError("Start the next task before adding a dependency")
@@ -122,6 +129,8 @@ class Runner:
             self.state = state = self.store.read(run_id)
             if answer is not None:
                 self._answer(*answer, remember=remember, remember_project=remember_project)
+                if state["phase"] == "done":
+                    return state
             if followup is not None:
                 if expected_goal_count is not None and len(state["goals"]) != expected_goal_count:
                     raise WorkflowError("Another terminal has already started the next task. Use orchestra resume to see it.")
@@ -179,6 +188,19 @@ class Runner:
                 self.event("interrupted", "Driver interrupted. Run state saved.")
                 raise
 
+    def _hold_rework(self, reason, *, resume_phase, proposal=None, task_id=None, outstanding=False):
+        state = self.state
+        options = ["Stop this assignment", "Run the proposed batch once" if proposal else "Continue this task once"]
+        if proposal:
+            reason += " Proposed workers: " + ", ".join(job["worker"] for job in proposal["jobs"]) + "."
+        text = "Automatic work paused. " + reason
+        state["rework_hold"] = dict(resume_phase=resume_phase, proposal=proposal, task_id=task_id, outstanding=outstanding)
+        state["questions"].append(dict(id=f"Q{len(state['questions']) + 1}", text=text, options=options,
+                                       recommendation=options[0], answer=None, kind="rework"))
+        state.pop("dispatch_waits", None)
+        state["phase"] = "waiting"
+        self.event("ask", text)
+
     def _answer(self, question_id, text, remember, remember_project=None):
         state = self.state
         if state["phase"] != "waiting" or state["questions"][-1]["id"] != question_id:
@@ -194,17 +216,42 @@ class Runner:
             number = int(text)
             if 1 <= number <= len(question["options"]):
                 text = question["options"][number - 1]
+        hold = state.get("rework_hold")
+        details = {}
+        if hold:
+            if rule is not None or text not in question["options"]:
+                raise WorkflowError("Choose 1 to stop or 2 to continue once. Rework approval applies only to this decision.")
+            stop, _ = question["options"]
+            if text != stop:
+                proposal = hold["proposal"]
+                if proposal:
+                    planned = validate_lead(proposal, state)
+                    commit_jobs(state, planned)
+                    details.update(affected=list(planned), evidence_repair=hold["outstanding"])
+                if hold["task_id"]:
+                    details["rework_task"] = hold["task_id"]
+                details["rework_approved"] = True
+            del state["rework_hold"]
+            if text == stop:
+                question.update(answer=text, answered_at=now())
+                for item in [*state["tasks"], *state.get("peer_requests", [])]:
+                    if item["status"] in ("ready", "waiting_peer"):
+                        item["status"] = "cancelled"
+                result = "Assignment stopped at the operator's request. Completed deliveries are available in the handoff."
+                state.update(phase="done", result=result, acceptance_status="incomplete")
+                self.event("finish", result, question=question_id, acceptance_status="incomplete")
+                return
         question.update(answer=text, remember=rule, answered_at=now())
         if remember_project is not None:
             question["remember_scope"] = "project"
-        state["phase"] = "lead"
-        self.event("decision", text, question=question_id)
+        state["phase"] = hold["resume_phase"] if hold else "lead"
+        self.event("decision", text, question=question_id, **details)
 
     def _context(self):
         state = self.state
         return dict(goals=list(state["goals"]), workspace=state["workspace"], sandbox=state["sandbox"],
                     decisions=[dict(id=q["id"], question=q["text"], options=q.get("options", []), answer=q["answer"]) for q in state["questions"]
-                               if q.get("answer")], preferences=self.store.preferences(state))
+                               if q.get("answer") and q.get("kind") != "rework"], preferences=self.store.preferences(state))
 
     def _notify(self, owner, actor, task_id, kind, value):
         with self.guard:
@@ -288,7 +335,18 @@ class Runner:
                         m["reviewed"] = True
                     lead["status"] = "ready"
                     action, message = reply["action"], reply["message"]
+                    details = {"affected": list(planned)} if planned else {}
                     if action in ("delegate", "adjust"):
+                        outstanding = bool(context["evidence_review"])
+                        reason = rework_reason(state, planned, outstanding)
+                        if reason:
+                            if live:
+                                self.event("rejected", "Repeated dispatch skipped. " + reason)
+                            else:
+                                self._hold_rework(reason, resume_phase="workers", proposal=reply, outstanding=outstanding)
+                            return
+                        if outstanding:
+                            details["evidence_repair"] = True
                         commit_jobs(state, planned)
                         state["phase"] = "workers"
                     elif action == "ask":
@@ -302,7 +360,6 @@ class Runner:
                         state.update(phase="done", result=message)
                     if not live:
                         state["error"] = None
-                    details = {"affected": list(planned)} if planned else {}
                     event_kind = "finish" if action == "finish_incomplete" else action
                     if action == "finish_incomplete":
                         details["acceptance_status"] = "incomplete"
@@ -320,6 +377,9 @@ class Runner:
         limit = state["team_size"] if state.get("team_size") is not None else 4
         pool = ThreadPoolExecutor(max_workers=limit + 1)
         futures, errors = {}, []
+        turns = Counter()
+        cursor = 0
+        granted_task = None
 
         def start(actor, reservation, fn, *args):
             future = pool.submit(fn, *args)
@@ -337,19 +397,39 @@ class Runner:
                         except Exception as exc:
                             errors.append(str(exc))
                 with self.guard:
+                    # Reconstruct the allowance on resume and consume only newly saved events on wakeup.
+                    for event in state["events"][cursor:]:
+                        kind = event["kind"]
+                        if kind == "work":
+                            turns[event.get("task")] += 1
+                            if event.get("task") == granted_task:
+                                granted_task = None
+                        elif kind == "decision" and event.get("rework_approved"):
+                            granted_task = event.get("rework_task")
+                            if granted_task:
+                                turns[granted_task] = MAX_AUTOMATIC_WORKER_TURNS - 1
+                        elif kind in ("decision", "followup"):
+                            turns.clear()
+                            granted_task = None
+                    cursor = len(state["events"])
                     busy = dict(futures.values())
-                    review = any(not m["reviewed"] for m in self._messages())
-                    if review and None not in busy and state["lead"]["status"] != "error":
-                        start(None, None, self._lead, True)
-                        busy[None] = None
                     by_id = {t["id"]: t for t in state["tasks"]}
                     done = {tid for tid, task in by_id.items() if task["status"] == "done"}
+                    submitted = {reservation[0] for reservation in busy.values() if reservation}
+                    held = next((t for t in state["tasks"] if t["status"] == "ready" and t["id"] not in submitted
+                                 and turns[t["id"]] >= MAX_AUTOMATIC_WORKER_TURNS and done.issuperset(t["inputs"])), None)
+                    review = any(not m["reviewed"] for m in self._messages())
+                    if review and (not held or granted_task) and None not in busy and state["lead"]["status"] != "error":
+                        start(None, None, self._lead, True)
+                        busy[None] = None
                     requests = state.get("peer_requests", [])
                     previous = state.get("dispatch_waits", {})
                     waits = {}
                     for peer, records in ((True, requests), (False, state["tasks"])):
                         for item in records:
                             name = item["worker"]
+                            if held and (peer or item["id"] != granted_task or review or errors):
+                                continue
                             if item["status"] != "ready" or (name in busy and busy[name][0] == item["id"]):
                                 continue
                             target = by_id[item["target_task"]] if peer else item
@@ -373,7 +453,12 @@ class Runner:
                     if not futures:
                         if errors:
                             raise WorkflowError(" / ".join(errors))
-                        if any(t["status"] != "done" for t in [*state["tasks"], *requests]):
+                        if held:
+                            name, tid = held["worker"], held["id"]
+                            reason = f"{tid} ({name}) reached its automatic turn limit before delivering a result."
+                            self._hold_rework(reason, resume_phase="workers", task_id=tid)
+                            return
+                        if any(t["status"] not in ("done", "cancelled") for t in [*state["tasks"], *requests]):
                             raise WorkflowError("No task can advance. Inspect worker dependencies and peer requests.")
                         state.update(phase="lead", error=None)
                         self.event("collected", "The lead received all deliveries from this batch")

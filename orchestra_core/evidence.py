@@ -18,7 +18,7 @@ def _parts(name):
 
 def validate_contract(criteria, state):
     labels = set()
-    answered = {q["id"] for q in state.get("questions", []) if q.get("answer")}
+    answered = {q["id"] for q in state.get("questions", []) if q.get("answer") and q.get("kind") != "rework"}
     for check in criteria:
         label = check["criterion"]
         if not label.strip() or label in labels:

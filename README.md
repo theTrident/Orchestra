@@ -97,6 +97,12 @@ For a task using real workers, try this prompt.
 
 You can also open Codex in the Orchestra checkout and enter `$orchestra` followed by your task. The project skill starts the runner from that chat, presents questions, and submits your answers.
 
+### Rework limits
+
+If a repair still leaves required checks unresolved, the next repair batch needs your decision. A second automatic recheck of the same delivery or an exact repeat of completed work also opens a decision. The prompt names the reason and the proposed workers. Choose **1** to stop and keep the deliveries, or **2** to run that batch once. Approval uses the saved plan directly. Opening status, inspecting a worker, or resuming an unanswered decision uses no model turns.
+
+Five completed dispatch rounds without a new operator decision also pause further dispatch. A task that keeps requesting checkpoints or peer input gets its initial turn and two automatic continuations before it pauses. That task can resume one turn at a time. These limits count Orchestra dispatches and worker turns. Token use inside a provider turn depends on the provider and any native subagents.
+
 ## Workspaces and sessions
 
 ```bash

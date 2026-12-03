@@ -263,16 +263,20 @@ def interact(drive, store, state, terminal):
             continue
         if waiting:
             q = state["questions"][-1]
+            rule = None
             if command in ("/remember", "/remember-project"):
-                text = arg.strip()
-                if not text:
+                text = rule = arg.strip()
+                if not rule:
                     print(f"Use {command} RULE to answer and save a preference.")
                     continue
-                state = drive(answer=(q["id"], text),
-                              remember_project=text if command == "/remember-project" else None,
-                              remember=text if command == "/remember" else None)
-            else:
-                state = drive(answer=(q["id"], text))
+            try:
+                state = drive(answer=(q["id"], text), remember=rule if command == "/remember" else None,
+                              remember_project=rule if command == "/remember-project" else None)
+            except WorkflowError as exc:
+                if not state.get("rework_hold") or store.read(state["id"])["phase"] != "waiting":
+                    raise
+                print(exc)
+                continue
         else:
             if state["backend"] == "demo":
                 text = seating_goal(text)
