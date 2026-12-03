@@ -94,7 +94,9 @@ def handoff_report(state):
             for access, names in task.get("resources", {}).items():
                 _field(rows, f"Resource {access}", ", ".join(names))
             for criterion in task.get("acceptance", []):
-                _field(rows, "Required check", criterion["criterion"])
+                label = criterion["criterion"]
+                owner = task.get("output_verifiers", {}).get(label)
+                _field(rows, f"Required check (verified by {owner})" if owner else "Required check", label)
             for check in task.get("verification", []):
                 _field(rows, f"Check ({check['outcome']})", f"{check['criterion']} — {check['observation']}")
                 _field(rows, "Checked commit", check.get("commit"))

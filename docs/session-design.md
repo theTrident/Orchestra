@@ -2,7 +2,7 @@
 
 Design review, 28 November 2026
 
-**Use one main terminal for everyday work.** Give the lead a task, add constraints during execution, and answer decisions there. Use `/worker NAME` for a dedicated read-only tmux window following that worker. A second pane running `orchestra status` can show the whole team alongside the lead.
+**Use one main terminal for everyday work.** Give the lead a task, add constraints during execution, and answer decisions there. Use `/worker NAME` to follow a named participant across jobs, or `/worker T1` to inspect just that task. Both views show recorded activity while the team keeps working.
 
 ## What survives an assignment
 
@@ -20,11 +20,11 @@ In a handoff, the lead names the upstream job IDs. The runner delivers the full 
 
 | Layout | What the operator sees | When it earns its screen space |
 | --- | --- | --- |
-| Main terminal | Live dispatches, source IDs, deliveries, and questions across the team | Everyday work. One place to catch a decision. Long instructions and overlapping jobs can make an individual worker hard to follow |
+| Main terminal in WSL or Linux | Live team activity and decisions. `/worker T1` opens a live task view in place. Press `q` to return to the lead | Follow one task and return automatically when the lead asks for a decision |
 | Main terminal and an on-demand observer | A second pane can run `orchestra status` for a team snapshot or `orchestra worker NAME --watch` for live activity | Follow a worker alongside the lead |
-| Dedicated worker window | `/worker NAME` or `/worker T1` opens or reuses a tmux window for that worker | Inspect a delay or an exchange of evidence, then switch back to the lead |
+| Dedicated tmux window | Each worker name or pinned task ID opens or reuses its own window. Press `q` to close the view | Inspect a delay or an exchange of evidence, then switch back to the lead |
 
-A status read takes a snapshot. Running `orchestra status --json` exposes saved deliveries and workflow events. Opening or closing a worker view leaves the main driver running. Instructions entered at the main prompt reach the lead for a live review. New dependencies gate delivery, and an affected worker resumes its own thread for verification.
+A status snapshot can show a pending input, a busy worker, a lead review, a conflicting resource or a full team. A recorded dispatch wait shows the time spent on its current blocker. Running `orchestra status --json` exposes saved deliveries and workflow events. Instructions entered at the main prompt reach the lead for a live review. New dependencies gate delivery, and an affected worker resumes its own thread for verification.
 
 ## Evidence from the official documentation
 

@@ -4,11 +4,14 @@ import os
 import random
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
 from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
+from orchestra_core.handoff import handoff_report
+from orchestra_core.protocol import validate_lead
 from orchestra_core.evidence import review_issues, snapshot, validate_contract
 from orchestra_core.store import Store, WorkflowError
 
@@ -138,6 +141,228 @@ class Evidence(unittest.TestCase):
                     self.data.write_text("17")
                     self.assertTrue(review_issues(state))
 
+    def test_artifact_checks_are_assigned_to_designated_verifier_before_dispatch(self):
+        for mode in ("pass", "fail", "intervening_change"):
+            with self.subTest(mode=mode):
+                case = self
+                run = self.store.create("Prepare an order for review", self.workspace, "fixture")
+                order = criterion("Release count", ["order.txt"], ["Q1"])
+                local = criterion("Unit test result")
+                jobs = [dict(job("build", "Write the order"), resources=dict(read=[], write=["order.txt"]),
+                             acceptance=[local, order]),
+                        job("relay", "Forward the receipt", "@build"),
+                        dict(job("review", "Verify quantity and write a report", "@relay"),
+                             resources=dict(read=["order.txt"], write=["report.txt"]), verify_outputs_of=["build"])]
+
+                class Model:
+                    def turn(self, role, thread, ctx, notify):
+                        if role == "lead":
+                            if not ctx["decisions"]:
+                                return action("ask", "Choose the unit", options=["items"])
+                            if not ctx["tasks"]:
+                                return action("delegate", "Prepare and verify", jobs)
+                            if mode == "pass":
+                                return action("finish", "Verified")
+                            return action("finish_incomplete", "Count did not match")
+                        if ctx["worker"] == "build":
+                            case.assertEqual(ctx["acceptance"], [local])
+                            case.assertEqual(ctx["output_verifiers"], {"Release count": "T3"})
+                            case.data.write_text("25" if mode == "fail" else "24")
+                            return checked("Local arithmetic passed", local["criterion"])
+                        if ctx["worker"] == "relay":
+                            if mode == "intervening_change":
+                                case.data.write_text("26")
+                            return result("Forwarded the count")
+                        case.assertEqual(ctx["acceptance"], [order])
+                        observation = "Read " + case.data.read_text()
+                        (case.workspace / "report.txt").write_text(observation)
+                        return checked(observation, order["criterion"], "fail" if mode == "fail" else "pass")
+
+                runner = Runner(self.store, backend=Model())
+                runner.drive(run)
+                state = runner.drive(run, answer=("Q1", "items"))
+                producer, _, verifier = state["tasks"]
+                expected = hashlib.sha256(b"25" if mode == "fail" else b"24").hexdigest()
+                self.assertEqual(producer["output_snapshot"], dict(files={"order.txt": expected}, decisions={"Q1": "items"}))
+                self.assertEqual(producer["acceptance"], [local, order])
+                self.assertEqual([r["criterion"] for r in producer["verification"]], ["Unit test result"])
+                self.assertEqual(verifier["verification"][0]["decisions"], {"Q1": "items"})
+                self.assertNotIn("unstable", verifier["verification"][0])
+                self.assertIn("verified by T3", handoff_report(state))
+                if mode == "pass":
+                    self.assertEqual(review_issues(state, ["T1", "T3"]), {})
+                    self.data.write_text("36")
+                else:
+                    self.assertEqual(state["acceptance_status"], "incomplete")
+                self.assertEqual(set(review_issues(state, ["T1", "T3"])), {"T1", "T3"})
+                if mode == "intervening_change":
+                    receipt, = verifier["verification"]
+                    self.assertEqual(receipt["outcome"], "pass")
+                    self.assertNotEqual(receipt["files"], producer["output_snapshot"]["files"])
+
+    def test_shared_verifier_keeps_independent_writer_receipts_separate(self):
+        case = self
+        parts = ("left", "right")
+        checks = {part: criterion("Inspect " + part, [part + ".txt"]) for part in parts}
+        jobs = [dict(job(part, "Produce part"), resources=dict(read=[], write=[part + ".txt"]), acceptance=[check])
+                for part, check in checks.items()]
+        jobs.append(dict(job("inspect", "Verify each part", "@left", "@right"),
+                         resources=dict(read=["."], write=[]), verify_outputs_of=list(parts)))
+        run = self.store.create("Release both parts", self.workspace, "fixture", team_size=3)
+
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "lead":
+                    return action("finish", "Parts verified") if ctx["tasks"] else action("delegate", "Prepare parts", jobs)
+                if ctx["worker"] in parts:
+                    (case.workspace / (ctx["worker"] + ".txt")).write_text(ctx["worker"])
+                    return result("Produced part")
+                receipts = []
+                for check in ctx["acceptance"]:
+                    contents = (case.workspace / check["files"][0]).read_text()
+                    receipts.append(dict(criterion=check["criterion"], observation=contents, outcome="pass"))
+                return dict(result("Inspected both parts"), checks=receipts)
+
+        state = Runner(self.store, backend=Model()).drive(run)
+        self.assertEqual(review_issues(state, ["T1", "T2", "T3"]), {})
+        (self.workspace / "right.txt").write_text("right part revised")
+        self.assertEqual(set(review_issues(state, ["T1", "T2", "T3"])), {"T2", "T3"})
+
+    def test_verifier_prerequisites_invalidate_the_writer_and_future_consumers(self):
+        gauge = self.workspace / "gauge.txt"
+        gauge.write_text("12")
+        order = criterion("Order matches", ["order.txt"])
+        calibration = criterion("Gauge calibrated", ["gauge.txt"])
+        sensor = criterion("Sensor inspected", ["sensor.txt"])
+        (self.workspace / "sensor.txt").write_text("12")
+        digest = hashlib.sha256(b"12").hexdigest()
+
+        def receipt(check):
+            return dict(criterion=check["criterion"], outcome="pass", observation="Read 12",
+                        decisions={}, files={check["files"][0]: digest})
+
+        def writer(tid, check, verifier):
+            return dict(id=tid, status="done", inputs=[], acceptance=[check],
+                        output_verifiers={check["criterion"]: verifier},
+                        output_snapshot=dict(files=receipt(check)["files"], decisions={}))
+
+        for chain in (False, True):
+            for peer in (False, True):
+                with self.subTest(chain=chain, peer=peer):
+                    state = self.store.read(self.run_id)
+                    state["goals"].append("Reuse the checked order")
+                    producer = writer("T1", order, "T3")
+                    source = dict(id="T2", status="done", inputs=[], acceptance=[calibration],
+                                  verification=[receipt(calibration)])
+                    verifier = dict(id="T3", status="done", inputs=["T1"], acceptance=[order],
+                                    verification=[receipt(order)])
+                    future = dict(id="T4", status="done", inputs=["T1"], assignment=2)
+                    state["tasks"] = [producer, source, verifier, future]
+                    if chain:
+                        # The calibration artifact has its own independent reviewer and reference.
+                        state["tasks"][1] = writer("T2", sensor, "T6")
+                        state["tasks"].extend([dict(source, id="T5"),
+                                               dict(verifier, id="T6", inputs=["T2", "T5"],
+                                                    acceptance=[sensor], verification=[receipt(sensor)])])
+                    if peer:
+                        state["peer_requests"] = [dict(id="P1", status="done", requester="T3",
+                                                       target_task="T2", source_revision=0)]
+                    else:
+                        verifier["inputs"].append("T2")
+                    gauge.write_text("12")
+                    self.assertEqual(review_issues(state), {})
+                    gauge.write_text("13")
+                    for tid in ("T1", "T4"):
+                        self.assertIn("gauge.txt changed", review_issues(state, [tid])[tid][0])
+                    self.assertIn("gauge.txt changed", review_issues(state)["T4"][0])
+                    if peer:
+                        gauge.write_text("12")
+                        state["tasks"][1]["revision"] = 1
+                        self.assertIn("earlier revision of T2", review_issues(state)["T4"][0])
+
+    def test_live_writer_revision_and_paired_rechecks_use_final_deliveries(self):
+        case = self
+        adjusted = threading.Event()
+        check = criterion("Inspect count", ["order.txt"])
+        jobs = [dict(job("build", "Write order"), resources=dict(read=[], write=["order.txt"]), acceptance=[check]),
+                dict(job("inspect", "Read order", "@build"), resources=dict(read=["order.txt"], write=[]),
+                     verify_outputs_of=["build"])]
+
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "lead":
+                    if "live_review" in ctx:
+                        return action("adjust", "Use the revised count", [job("build", "Use 24")])
+                    if not ctx["tasks"]:
+                        return action("delegate", "Build and inspect", jobs)
+                    if len(ctx["tasks"]) == 2:
+                        return action("delegate", "Produce a second edition",
+                                      [dict(job("build", "Produce 36"), recheck="T1"),
+                                       dict(job("inspect", "Inspect the new edition", "@build"),
+                                            recheck="T2", verify_outputs_of=["build"])])
+                    return action("finish", "Current edition inspected")
+                tid = ctx["task_id"]
+                if ctx["worker"] == "build":
+                    case.assertNotIn("acceptance", ctx)
+                    case.assertEqual(ctx["output_verifiers"], {"Inspect count": "T2" if tid == "T1" else "T4"})
+                    if tid == "T1" and not ctx["constraints"]:
+                        case.data.write_text("18")
+                        runner.submit("Change the count to 24")
+                        case.assertTrue(adjusted.wait(5))
+                        return result("First estimate")
+                    if tid == "T1":
+                        producer = case.store.read(case.run_id)["tasks"][0]
+                        case.assertNotIn("output_snapshot", producer)
+                        case.assertEqual(ctx["checkpoint"]["summary"], "First estimate")
+                    case.data.write_text("24" if tid == "T1" else "36")
+                    return result("Final count")
+                return checked("Observed " + case.data.read_text(), check["criterion"])
+
+        runner = Runner(self.store, lambda e: adjusted.set() if e["kind"] == "adjusted" else None, backend=Model())
+        state = runner.drive(self.run_id)
+        self.assertEqual(review_issues(state), {})
+        first, inspected, newer, reinspected = self.store.read(self.run_id)["tasks"]
+        self.assertEqual(first["revision"], 1)
+        self.assertEqual(first["output_snapshot"]["files"], {"order.txt": hashlib.sha256(b"24").hexdigest()})
+        self.assertEqual(inspected["verification"][0]["files"], first["output_snapshot"]["files"])
+        self.assertEqual(newer["supersedes"], "T1")
+        self.assertEqual(reinspected["supersedes"], "T2")
+        self.assertIn("T3", reinspected["inputs"])
+        self.assertEqual(newer["output_snapshot"]["files"], {"order.txt": hashlib.sha256(b"36").hexdigest()})
+        self.assertEqual(reinspected["verification"][0]["files"], newer["output_snapshot"]["files"])
+
+    def test_output_check_transfer_requires_explicit_unambiguous_scoped_verification(self):
+        state = self.store.read(self.run_id)
+        state.pop("team_size")
+        check = criterion("Output count", ["order.txt", "settings"])
+        writer = dict(job("build", "Write the order"), resources=dict(read=[], write=["order.txt"]), acceptance=[check])
+        reader = dict(job("display", "Display the order", "@build"), resources=dict(read=["."], write=[]))
+        def plan(*jobs):
+            return validate_lead(action("delegate", "Publish the order", jobs), state)
+        for jobs in ([writer], [writer, reader], [writer, dict(reader, acceptance=[check])]):
+            self.assertNotIn("output_verifiers", plan(*jobs)["T1"])
+        verifier = dict(reader, verify_outputs_of=["build"])
+        rewrite = dict(job("rewrite", "Revise inputs"), resources=dict(read=[], write=["settings"]))
+        for invalid, message in [
+            ([writer, dict(verifier, inputs=[])], "dependency"),
+            ([dict(writer, acceptance=[criterion("Informational")]), verifier], "declared writes"),
+            ([writer, dict(verifier, resources=dict(read=["order.txt"], write=[]))], "read access"),
+            ([writer, dict(verifier, resources=dict(read=["."], write=["settings"]))], "read-only"),
+            ([writer, verifier, dict(verifier, worker="audit")], "one owner"),
+            ([writer, verifier, rewrite], "Order"),
+            ([writer, dict(rewrite, inputs=["@build"]), dict(verifier, inputs=["@rewrite"])], "Order"),
+            ([writer, dict(verifier, acceptance=[criterion("Output count", ["settings"])])], "distinct labels"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(WorkflowError, message):
+                plan(*invalid)
+        planned = plan(verifier, writer)
+        self.assertEqual(planned["T2"]["output_verifiers"], {"Output count": "T1"})
+        self.assertEqual(planned["T1"]["acceptance"], [check])
+        for ordered in ([rewrite, dict(writer, inputs=["@rewrite"]), verifier],
+                        [writer, verifier, dict(rewrite, inputs=["@display"])]):
+            planned = plan(*ordered)
+            self.assertEqual(sum(bool(t.get("output_verifiers")) for t in planned.values()), 1)
+
     def test_old_snapshots_and_safe_file_inputs(self):
         state = self.store.read(self.run_id)
         self.assertEqual(review_issues(state), {})
@@ -161,6 +386,33 @@ class Evidence(unittest.TestCase):
         issues = review_issues(state)
         self.assertEqual(set(issues), {"T2", "T3"})
         self.assertIn("T4", issues["T3"][0])
+
+    def test_delegated_receipt_is_visible_through_a_writer_and_future_consumers(self):
+        check = criterion("Order matches", ["order.txt"])
+        state = self.store.read(self.run_id)
+        writer = dict(id="T1", inputs=[], status="done", acceptance=[check], output_verifiers={"Order matches": "T2"})
+        writer["output_snapshot"] = dict(files={"order.txt": hashlib.sha256(b"12").hexdigest()}, decisions={})
+        verifier = dict(id="T2", inputs=["T1"], status="ready", acceptance=[check])
+        state["tasks"] = [writer, verifier]
+        self.assertIn("waiting for T2", review_issues(state, ["T1"])["T1"][0])
+        verifier.update(status="done", verification=[dict(criterion="Order matches", outcome="pass",
+                        observation="Observed 12", files={"order.txt": hashlib.sha256(b"12").hexdigest()}, decisions={})])
+        self.assertEqual(review_issues(state, ["T1"]), {})
+        self.data.write_text("13")
+        self.assertEqual(set(review_issues(state)), {"T2"})
+        self.assertIn("T2", review_issues(state, ["T1"])["T1"][0])
+        state["goals"].append("Reuse the order")
+        state["tasks"].append(dict(id="T3", inputs=["T1"], status="done", assignment=2))
+        self.assertIn("file order.txt changed", review_issues(state)["T3"][0])
+        replacement = dict(verifier, id="T4", assignment=2, supersedes="T2", inputs=["T2", "T1"])
+        replacement["verification"] = [dict(verifier["verification"][0], files={"order.txt": hashlib.sha256(b"13").hexdigest()})]
+        state["tasks"].append(replacement)
+        for reasons in review_issues(state, ["T1", "T3"]).values():
+            self.assertIn("order.txt at delivery differs", reasons[0])
+        self.assertEqual(set(review_issues(state, ["T1", "T3"])), {"T1", "T3"})
+        self.data.write_text("12")
+        replacement["verification"] = verifier["verification"]
+        self.assertEqual(review_issues(state, ["T1", "T3"]), {})
 
     def test_random_peer_and_input_graphs_match_independent_reachability(self):
         state = self.store.read(self.run_id)

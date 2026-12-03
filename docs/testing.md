@@ -14,7 +14,7 @@ For a larger pre-release run, use additional order seeds. Each seed drives the r
 python3 tests/release_matrix.py --first 256 --count 2048
 ```
 
-With tmux installed, `python3 tests/tmux_smoke.py` checks the activity view, answers a decision in a 40-column by 14-row pane, and resumes the same lead and three workers. A file-controlled worker also exercises the elapsed display during a resize.
+With tmux installed, `python3 tests/tmux_smoke.py` checks the activity view, answers a decision in a 40-column by 14-row pane, and resumes the same lead and three workers. A file-controlled worker also exercises the elapsed display during a resize. The offline suite uses a pseudo-terminal to check the same worker views outside tmux, including returning to a pending decision.
 
 The following scenarios use a signed-in Codex instance, an isolated temporary workspace, a read-only sandbox, and predetermined operator answers.
 
@@ -73,3 +73,12 @@ The DMA CLI rejected the incomplete capture and preserved all 64 bytes. The tele
 Signed-in Antigravity completed the two-assignment shipping scenario with a native child agent, a worker-to-worker handoff, an operator decision and session reuse. The installed CLI also passed nine additional fault scenarios with local providers. These covered interruption before and after a session ID was recorded, a partial reply, interruption after a decision commit, and competing resumes and answers. Twelve conflicting answers produced one saved decision.
 
 Both engineering teams spent extra turns rechecking downstream work after replacing an upstream delivery. The DMA run produced 13 deliveries and telemetry produced 14. For a change followed by verification, assign the mutable output to the writer and give its file-based acceptance criteria to a subsequent read-only task.
+
+
+## Read-only rechecks and output verification
+
+Eight paired scheduler trials replayed two read-only checks with fixed workloads of 120 ms and 90 ms. The median time from the first check starting to the second finishing fell from 218 ms to 120 ms. In every trial, a third worker writing the shared file started after both readers released it.
+
+In a shipping-manifest fixture, publishing a file and verifying it took four worker turns on the previous checkout and two with an explicit downstream verifier. Changing the manifest after delivery invalidated the producer's evidence even when the verifier passed the new contents. A fresh producer delivery and a matching verifier receipt restored acceptance. The integration regressions also cover two writers sharing one verifier and a constraint arriving while a writer is running. [Acceptance tests](../tests/test_evidence.py) · [Scheduling tests](../tests/test_resources.py)
+
+A signed-in Codex run repeated the two-worker handoff with ten fictional order rows. The writer and verifier independently arrived at east 10, north 0 and west 4, totaling 14. The run took 86 seconds with two lead turns and two worker turns. An independent digest check matched both files to the producer snapshot and the verifier receipt.

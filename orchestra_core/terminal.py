@@ -10,6 +10,7 @@ from pathlib import Path
 from textwrap import wrap
 
 from .live_input import LiveInput
+from .watch import inspect_worker, task_status
 
 def cells(text):
     width = 0
@@ -48,7 +49,8 @@ class Terminal:
             self.rule, self.arrow, self.ending = "─", "›", "…"
         except UnicodeEncodeError:
             self.rule, self.arrow, self.ending = "-", ">", "..."
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.deferred_events = None
         self.footer_width = 0
         self.active = set()
         self.phase = ""
@@ -205,6 +207,9 @@ class Terminal:
             self.heading("Work")
             for task in state["tasks"]:
                 self.row(task["status"].capitalize(), self.handoff(task["id"], task["worker"], task["inputs"]), "1")
+                status = task_status(state, task, elapsed=True)
+                if status != task["status"]:
+                    self.prose(status, "  ")
                 result = task.get("result") or {}
                 self.prose(result.get("summary") or task["instruction"], "  ")
         self.outcome(state)
@@ -241,9 +246,39 @@ class Terminal:
             self.out.flush()
             self.footer_width = 0
 
+    def observe_worker(self, store, run_id, selector):
+        # LiveInput calls the viewer on its own reader thread. At a decision
+        # prompt the foreground calls it directly. Only one reader owns stdin.
+        with self.lock:
+            self.clear_footer()
+            self.deferred_events = []
+            editor = self.editor
+            if self.cursor_controls:
+                self.out.write("\033[?1049h")
+            else:
+                self.line()
+            self.out.flush()
+        try:
+            inspect_worker(store, run_id, selector, watch=True, stream=self.out, stop=editor.stop if editor else None)
+        finally:
+            with self.lock:
+                if self.cursor_controls:
+                    self.out.write("\033[?1049l")
+                else:
+                    self.line("Back to the lead.")
+                events, self.deferred_events = self.deferred_events, None
+                for event in events:
+                    self.report(event)
+                if editor and not editor.stop.is_set():
+                    editor.draw()
+                self.out.flush()
+
     def report(self, event):
         kind = event["kind"]
         with self.lock:
+            if self.deferred_events is not None:
+                self.deferred_events.append(event)
+                return
             self.clear_footer()
             self.last_update = time.monotonic()
             if self.new_activity and kind in ("lead", "review", "work", "retry", "error"):
@@ -297,7 +332,7 @@ class Terminal:
     def tick(self, started):
         with self.lock:
             now = time.monotonic()
-            if not self.phase or now - self.last_update < 3:
+            if self.deferred_events is not None or not self.phase or now - self.last_update < 3:
                 return
             count = len(self.active)
             label = (f"{count} worker{'s' if count != 1 else ''} active" if count else self.phase)

@@ -54,6 +54,9 @@ def plan_jobs(state, jobs, live=False):
             item["acceptance"] = list(criteria.values())
         requested = job.get("resources", {})
         previous = old.get("resources", {}) if old else {}
+        if job.get("recheck") and requested.get("read") and not requested.get("write"):
+            # A fresh, explicitly read-only turn still protects the original inputs and outputs.
+            previous = {"read": [*previous.get("read", ()), *previous.get("write", ())]}
         checked_files = {name for check in criteria.values() for name in check["files"]}
         if previous or any(requested.values()) or checked_files:
             item["resources"] = combine_resources(state["workspace"], previous, requested, checked_files)

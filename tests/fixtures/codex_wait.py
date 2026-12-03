@@ -39,7 +39,10 @@ if role == "lead":
         answer.update(action="finish", message="Queued order verified", jobs=[])
     elif context["tasks"]:
         assert {task["result"]["summary"] for task in context["tasks"]} == {"fast", "slow"}
-        answer.update(action="finish", message="Both jobs delivered", jobs=[])
+        if Path("ask-after-workers").is_file() and not context["decisions"]:
+            answer.update(action="ask", message="Which receipt?", options=["First", "Second"], jobs=[])
+        else:
+            answer.update(action="finish", message="Both jobs delivered", jobs=[])
 else:
     emit("item.started", item={"type":"command_execution", "command":"printf fixture-count"})
     if role == "slow" and not Path("release").exists():

@@ -11,7 +11,7 @@ from orchestra_core.coordination import commit_jobs
 from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.protocol import validate_lead
-from orchestra_core.resources import combine_resources, conflicts
+from orchestra_core.resources import combine_resources, conflicts, resource_conflict
 from orchestra_core.store import Store, WorkflowError
 
 
@@ -144,6 +144,65 @@ class SharedResources(unittest.TestCase):
         self.assertEqual(len(edit_starts), 2)
         self.assertLess(events.index(("delivered", "build")), edit_starts[1])
 
+    def test_read_only_rechecks_overlap_and_block_a_conflicting_writer(self):
+        sources = {"planner": "planner.py", "replay": "replay.py"}
+        writers = [assignment(worker, write=[path]) for worker, path in sources.items()]
+        readers = [
+            dict(assignment("planner", read=["work-order.txt"]), recheck="T1"),
+            dict(assignment("replay", read=["planner.py"]), recheck="T2"),
+            assignment("publish", write=["planner.py"]),
+        ]
+        meet = threading.Barrier(2, timeout=5)
+        planner_file = self.work / "planner.py"
+
+        def work(ctx):
+            worker = ctx["worker"]
+            if worker == "publish":
+                planner_file.write_text("revised")
+            elif "recheck" in ctx:
+                self.assertFalse(ctx["resources"]["write"])
+                self.assertIn(str(self.work / sources[worker]), ctx["resources"]["read"])
+                meet.wait()
+                self.assertEqual(planner_file.read_text(), "initial")
+            else:
+                (self.work / sources[worker]).write_text("initial")
+            return result("Verified")
+
+        class TwoStages(Model):
+            def turn(model, role, thread, ctx, notify):
+                if role == "lead" and len(ctx["tasks"]) == len(writers):
+                    return action("delegate", "Verify the saved files and publish", readers)
+                return super().turn(role, thread, ctx, notify)
+
+        state = Runner(self.store, backend=TwoStages(writers, work)).drive(self.run)
+        self.assertEqual(planner_file.read_text(), "revised")
+        events = [(event["kind"], event.get("task")) for event in state["events"]]
+        for tid in ("T3", "T4"):
+            self.assertLess(events.index(("delivered", tid)), events.index(("work", "T5")))
+        for task in state["tasks"][:2]:
+            self.assertEqual(task["resources"]["write"], [str(self.work / sources[task["worker"]])])
+
+    def test_only_explicit_read_only_rechecks_may_release_writes(self):
+        state = self.store.read(self.run)
+        first = assignment("verify", read=["spec"], write=["out", "@board"])
+        commit_jobs(state, validate_lead(action("delegate", "Prepare", [first]), state))
+        reads = {"read": ["out"], "write": []}
+
+        def plan(job, live=False):
+            return next(iter(validate_lead(action("adjust" if live else "delegate", "Review", [job]),
+                                           state, live=live).values()))["resources"]
+
+        update = dict(job("verify", "Inspect out"), resources=reads)
+        original = state["tasks"][0]["resources"]
+        self.assertEqual(plan(update, live=True), original)
+        state["tasks"][0].update(status="done", result=result("Ready"))
+        base = dict(job("verify", "Check the output"), recheck="T1")
+        for requested in ({}, {"resources": {"read": [], "write": []}},
+                          {"resources": {"read": ["out"], "write": ["@board"]}}):
+            self.assertEqual(plan(dict(base, **requested)), original)
+        self.assertEqual(plan(dict(base, resources=reads)),
+                         {"read": sorted([str(self.work / "spec"), str(self.work / "out"), "@board"]), "write": []})
+
     def test_normalized_claims_and_legacy_adjustment(self):
         state = self.store.read(self.run)
         jobs = [assignment("build", read=["tmp/../cache", "@gpu:0"], write=["cache"])]
@@ -156,3 +215,5 @@ class SharedResources(unittest.TestCase):
                 validate_lead(action("delegate", "Bad declaration", [assignment("bad", write=[name])]), state)
         other = combine_resources(self.work, {}, {"write": ["@gpu:01"]})
         self.assertFalse(conflicts(claims, other))
+        self.assertEqual(resource_conflict({"read": [str(self.work / "cache/unit")]}, claims),
+                         ("read", str(self.work / "cache/unit"), "write", str(self.work / "cache")))

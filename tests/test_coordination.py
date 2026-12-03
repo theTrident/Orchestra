@@ -4,6 +4,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from io import StringIO
 from pathlib import Path
 
 from orchestra_core.coordination import commit_jobs
@@ -11,7 +12,7 @@ from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.protocol import validate_lead
 from orchestra_core.store import Store, WorkflowError
-from orchestra_core.watch import worker_view
+from orchestra_core.watch import inspect_worker, worker_view
 
 
 class Model:
@@ -40,6 +41,27 @@ class Coordination(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.store = Store(Path(temp.name)/"records")
         self.run_id = self.store.create("Review the order", temp.name, "fixture", team_size=2)
+
+    def test_resource_wait_is_visible_from_a_separate_snapshot_and_clears_on_release(self):
+        writing, release = threading.Event(), threading.Event()
+        jobs = [dict(job("build", "Produce output"), resources={"read": [], "write": ["build"]}),
+                dict(job("check", "Check current output"), resources={"read": ["build/data"], "write": []})]
+
+        def work(ctx):
+            if ctx["worker"] == "build":
+                writing.set()
+                self.assertTrue(release.wait(5))
+            return result("Verified")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            drive = pool.submit(Runner(self.store, backend=Model(jobs, work)).drive, self.run_id)
+            try:
+                self.assertTrue(writing.wait(5))
+                snapshot = Store(self.store.root).read(self.run_id)
+                self.assertRegex(worker_view(snapshot, "T2"), r"waiting for T1 \(build\) to release build \(\d+:\d\d\)")
+            finally:
+                release.set()
+            self.assertNotIn("dispatch_waits", drive.result(timeout=5))
 
     def test_sibling_dependency_can_point_forward_and_preserves_evidence(self):
         jobs = [job("check", "Verify the total", "@price"), job("price", "Compute the total")]
@@ -265,6 +287,22 @@ class Coordination(unittest.TestCase):
         with self.assertRaisesRegex(WorkflowError, "Interrupted peer"):
             first.drive(self.run_id)
         before = self.store.read(self.run_id)
+        lifecycle = [e for e in before["events"] if e.get("request") == "P1"]
+        self.assertEqual([e["kind"] for e in lifecycle], ["peer_ask", "peer_work", "error"])
+        self.assertEqual(lifecycle[-1]["task"], "P1")
+        for selector in ("T1", "T2", "blue", "red"):
+            output = StringIO()
+            inspect_worker(self.store, self.run_id, selector, stream=output)
+            self.assertIn("blue is answering P1", output.getvalue())
+            self.assertIn("error  P1: Interrupted peer response", output.getvalue())
+        # Saved peer failures from earlier versions contain only the request ID in task.
+        for field in ("request", "recipient"):
+            del lifecycle[-1][field]
+        self.store.save(before)
+        for selector in ("T2", "red"):
+            output = StringIO()
+            inspect_worker(self.store, self.run_id, selector, stream=output)
+            self.assertIn("error  P1: Interrupted peer response", output.getvalue())
         with self.assertRaisesRegex(WorkflowError, "retry"):
             Runner(self.store, backend=model).drive(self.run_id)
         s = Runner(self.store, backend=model).drive(self.run_id, retry=True)

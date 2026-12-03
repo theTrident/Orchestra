@@ -2,6 +2,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from pathlib import Path
 
 from .antigravity import Antigravity
 from .backend import Codex
@@ -10,8 +11,25 @@ from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
 from .history import lead_history, recall
 from .protocol import validate_lead, validate_worker
-from .resources import conflicts
+from .resources import resource_conflict
 from .store import StaleDraft, WorkflowError, now
+
+
+def _dispatch_wait(worker, claims, busy, limit, workspace):
+    """Explain the same reservations and capacity limits used for dispatch."""
+    if None in busy:
+        return "waiting for the lead to review an update"
+    if worker in busy:
+        return f"waiting for {worker} to finish {busy[worker][0]}"
+    for owner, (item_id, held) in busy.items():
+        conflict = resource_conflict(claims, held)
+        if conflict:
+            path = Path(conflict[3])
+            display = path.relative_to(workspace) if path.is_relative_to(workspace) else path
+            return f"waiting for {item_id} ({owner}) to release {display}"
+    if len(busy) >= limit:
+        return "waiting for an available worker slot"
+    return None
 
 
 class Runner:
@@ -122,6 +140,7 @@ class Runner:
                 for item in dirty:
                     item["status"] = "ready"
                 state["error"] = None
+                state.pop("dispatch_waits", None)
                 self.event("retry", "Retrying unconfirmed turns and reusing completed deliveries")
             if self.default_backend:
                 try:
@@ -156,6 +175,7 @@ class Runner:
                         return state
             except KeyboardInterrupt:
                 self.backend.cancel()
+                state.pop("dispatch_waits", None)
                 self.event("interrupted", "Driver interrupted. Run state saved.")
                 raise
 
@@ -301,9 +321,9 @@ class Runner:
         pool = ThreadPoolExecutor(max_workers=limit + 1)
         futures, errors = {}, []
 
-        def start(actor, fn, *args, claims=None):
+        def start(actor, reservation, fn, *args):
             future = pool.submit(fn, *args)
-            futures[future] = (actor, claims or {})
+            futures[future] = (actor, reservation)
             future.add_done_callback(lambda _: self.wakeup.set())
 
         try:
@@ -320,25 +340,36 @@ class Runner:
                     busy = dict(futures.values())
                     review = any(not m["reviewed"] for m in self._messages())
                     if review and None not in busy and state["lead"]["status"] != "error":
-                        start(None, self._lead, True)
-                        busy[None] = {}
+                        start(None, None, self._lead, True)
+                        busy[None] = None
                     by_id = {t["id"]: t for t in state["tasks"]}
                     done = {tid for tid, task in by_id.items() if task["status"] == "done"}
                     requests = state.get("peer_requests", [])
-                    if None not in busy:
-                        for peer, records in ((True, requests), (False, state["tasks"])):
-                            for t in records:
-                                name = t["worker"]
-                                if len(busy) >= limit:
-                                    break
-                                if t["status"] != "ready" or name in busy or (not peer and not done.issuperset(t["inputs"])):
-                                    continue
-                                target = by_id[t["target_task"]] if peer else t
-                                claims = target.get("resources", {})
-                                if any(conflicts(claims, held) for held in busy.values()):
-                                    continue
-                                start(name, self._worker, t, peer, target.get("revision", 0), claims=claims)
-                                busy[name] = claims
+                    previous = state.get("dispatch_waits", {})
+                    waits = {}
+                    for peer, records in ((True, requests), (False, state["tasks"])):
+                        for item in records:
+                            name = item["worker"]
+                            if item["status"] != "ready" or (name in busy and busy[name][0] == item["id"]):
+                                continue
+                            target = by_id[item["target_task"]] if peer else item
+                            claims = target.get("resources", {})
+                            pending = [] if peer else [ref for ref in item["inputs"] if ref not in done]
+                            reason = ("waiting for " + ", ".join(pending) if pending else
+                                      _dispatch_wait(name, claims, busy, limit, state["workspace"]))
+                            if reason:
+                                prior = previous.get(item["id"], {})
+                                waits[item["id"]] = prior if prior.get("reason") == reason else dict(reason=reason, since=now())
+                                continue
+                            reservation = (item["id"], claims)
+                            start(name, reservation, self._worker, item, peer, target.get("revision", 0))
+                            busy[name] = reservation
+                    if waits != previous:
+                        if waits:
+                            state["dispatch_waits"] = waits
+                        else:
+                            del state["dispatch_waits"]
+                        self.store.save(state)
                     if not futures:
                         if errors:
                             raise WorkflowError(" / ".join(errors))
@@ -358,6 +389,7 @@ class Runner:
         state = self.state
         name = item["worker"]
         actor = state["workers"][name]
+        exchange = dict(request=item["id"], recipient=item["source"]) if peer else {}
         try:
             with self.guard:
                 by_id = {t["id"]: t for t in state["tasks"]}
@@ -371,12 +403,17 @@ class Runner:
                 item["status"] = "running"
                 sources = " (from " + ", ".join(task["inputs"]) + ")" if task["inputs"] else ""
                 if peer:
-                    self.event("peer_work", f"{name} is answering {item['id']}", actor=name, task=task["id"])
+                    self.event("peer_work", f"{name} is answering {item['id']}", actor=name, task=task["id"], **exchange)
                 else:
                     self.event("work", f"{task['id']} -> {name}{sources}: {task['instruction']}",
                                actor=name, task=task["id"], inputs=task["inputs"])
                 ctx = self._context()
-                criteria = task.get("acceptance", []) if not peer else []
+                assigned = [] if peer else task.get("acceptance", [])
+                owners = task.get("output_verifiers", {})
+                criteria = [c for c in assigned if c["criterion"] not in owners]
+                delegated = [c for c in assigned if c["criterion"] in owners]
+                if delegated:
+                    ctx["output_verifiers"] = owners
                 if criteria:
                     ctx["acceptance"] = criteria
                 if task.get("resources"):
@@ -402,21 +439,27 @@ class Runner:
             reply = self.backend.turn("worker", actor["thread"], ctx, lambda k, v: self._notify(actor, name, task["id"], k, v))
             validate_worker(reply)
             records = []
-            if criteria and reply["outcome"] in ("done", "needs_input"):
-                after = snapshot(criteria, state)
-                records = record_checks(criteria, reply, before, after, state["workspace"])
+            output_snapshot = None
+            if assigned and reply["outcome"] in ("done", "needs_input"):
+                after = snapshot(assigned, state)
+                if criteria:
+                    records = record_checks(criteria, reply, before, after, state["workspace"])
+                if delegated:
+                    output_snapshot = dict(files={path: after[0][path] for c in delegated for path in c["files"]},
+                                           decisions={qid: after[1][qid] for c in delegated for qid in c["decisions"]})
             with self.guard:
                 if peer:
                     if revision != task.get("revision", 0):
                         item["status"] = "ready"
-                        self.event("recheck", f"{name} will answer {item['id']} using the revised task", actor=name, task=task["id"])
+                        self.event("recheck", f"{name} will answer {item['id']} using the revised task",
+                                   actor=name, task=task["id"], **exchange)
                         return
                     if reply["outcome"] not in ("done", "needs_input"):
                         raise WorkflowError("A peer reply must return available findings or explain what is missing.")
                     item.update(status="done", result=reply, source_revision=revision, error=None)
                     by_id[item["requester"]]["status"] = "ready"
                     self.event("peer_reply", f"{name} -> {item['source']}  {reply['summary']}", actor=name, task=task["id"],
-                               request=item["id"], recipient=item["source"])
+                               **exchange)
                     return
                 if revision != task.get("revision", 0):
                     task.update(status="ready", checkpoint=reply)
@@ -454,11 +497,13 @@ class Runner:
                 else:
                     if criteria:
                         task["verification"] = records
+                    if output_snapshot is not None:
+                        task["output_snapshot"] = output_snapshot
                     task.update(status="done", result=reply, error=None)
                     self.event("delivered", f"{task['id']} <- {name}: {reply['summary']}", actor=name, task=task["id"])
         except Exception as exc:
             with self.guard:
                 item.update(status="error", error=str(exc))
                 state["error"] = f"{item['id']}: {exc}"
-                self.event("error", state["error"], actor=name, task=item["id"])
+                self.event("error", state["error"], actor=name, task=item["id"], **exchange)
             raise

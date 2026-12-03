@@ -9,6 +9,7 @@ import sys
 import termios
 import time
 import tty
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .coordination import find_task
@@ -17,7 +18,13 @@ from .history import recall
 from .store import WorkflowError
 
 
-def task_status(state, task):
+def task_status(state, task, *, elapsed=False):
+    wait = state.get("dispatch_waits", {}).get(task["id"])
+    if wait and task["status"] == "ready" and not state.get("error"):
+        if elapsed:
+            seconds = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(wait["since"])).total_seconds()))
+            return f"{wait['reason']} ({seconds // 60:02d}:{seconds % 60:02d})"
+        return wait["reason"]
     if task["status"] == "ready":
         done = {t["id"] for t in state["tasks"] if t["status"] == "done"}
         pending = [tid for tid in task["inputs"] if tid not in done]
@@ -35,7 +42,7 @@ def worker_view(state, selector="", *, checkpoints=False):
         rows = []
         for name in state["workers"]:
             task = find_task(state, "@" + name, current=True)
-            rows.append(f"{name}  {task['id']}  {task_status(state, task)}" if task else f"{name}  idle")
+            rows.append(f"{name}  {task['id']}  {task_status(state, task, elapsed=True)}" if task else f"{name}  idle")
             if checkpoints and task and task["status"] != "done" and task.get("checkpoint"):
                 rows.append("  Last update  " + task["checkpoint"]["summary"])
         if not rows and state.get("team_size") == 0:
@@ -44,7 +51,7 @@ def worker_view(state, selector="", *, checkpoints=False):
     t = find_task(state, selector)
     if t is None:
         return f"Unknown worker or task {selector}. Use /workers to list the team."
-    lines = [f"{t['id']}  {t['worker']}  {task_status(state, t)}", t["instruction"]]
+    lines = [f"{t['id']}  {t['worker']}  {task_status(state, t, elapsed=True)}", t["instruction"]]
     if t["inputs"]:
         lines.append("Inputs  " + ", ".join(t["inputs"]))
     for access, names in t.get("resources", {}).items():
@@ -60,6 +67,8 @@ def worker_view(state, selector="", *, checkpoints=False):
     for msg in state.get("peer_requests", []):
         if msg["requester"] == t["id"] or msg.get("target_task") == t["id"]:
             lines.append(f"{msg['id']}  {msg['source']} -> {msg['worker']}  {msg['question']}")
+            if msg.get("error"):
+                lines.append("  Error  " + msg["error"])
             if msg.get("result"):
                 lines.append("  Reply  " + msg["result"]["summary"])
                 lines.extend("    " + value for value in msg["result"]["evidence"])
@@ -79,7 +88,7 @@ def evidence_view(state, references, check=False):
     return json.dumps(records, ensure_ascii=False, indent=2)
 
 
-def inspection(store, run_id, text, active):
+def inspection(store, run_id, text, active, inline=None):
     command, _, arg = text.partition(" ")
     if command == "/help":
         return ("Type a message to the lead while it works. /next TASK queues work. /after WORKER SOURCE adds a dependency. "
@@ -100,17 +109,17 @@ def inspection(store, run_id, text, active):
     if command == "/worker":
         if not arg.strip():
             raise WorkflowError("Use /worker NAME or /worker T1.")
-        return open_worker(store, state, arg.strip())
+        return open_worker(store, state, arg.strip(), inline)
     roster = worker_view(state, checkpoints=command == "/status")
     if command == "/status":
         return f"Task {len(state['goals'])}  {state['phase']}  |  {len(state.get('queued_tasks', []))} queued\n" + roster
     return roster
 
 
-def worker_name(state, selector):
+def worker_target(state, selector):
     task = find_task(state, selector)
     if task:
-        return task["worker"]
+        return task
     raise WorkflowError(f"Unknown worker or task {selector}. Use /workers to list the team.")
 
 
@@ -128,11 +137,16 @@ def event_line(event):
     return plain(f"{event['at'][11:19]}  {event['kind']}  {text}")
 
 
-def open_worker(store, state, selector):
-    name = worker_name(state, selector)
+def open_worker(store, state, selector, inline=None):
+    target = worker_target(state, selector)
+    name = target["worker"]
     pane = os.environ.get("TMUX_PANE")
-    if not (pane and os.environ.get("TMUX") and shutil.which("tmux")):
-        return worker_view(state, selector) + f"\nLive view in another terminal: orchestra worker {name} --run {state['id']} --watch"
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    if not (interactive and pane and os.environ.get("TMUX") and shutil.which("tmux")):
+        if interactive and inline is not None:
+            inline(store, state["id"], selector)
+            return ""
+        return worker_view(state, selector) + f"\nLive view in another terminal: orchestra worker {selector} --run {state['id']} --watch"
 
     def tmux(*args):
         try:
@@ -144,38 +158,71 @@ def open_worker(store, state, selector):
         return result.stdout.strip()
 
     session = tmux("display-message", "-p", "-t", pane, "#{session_id}")
-    marker = f"{state['id']}/{name}"
+    pinned = target["id"] == selector
+    marker = f"{state['id']}/{name}" + (f"/{selector}" if pinned else "")
     window_format = "#{window_id} #{?@orchestra_worker,#{@orchestra_worker},#{@codex_work_worker}}"
     for row in tmux("list-windows", "-t", session, "-F", window_format).splitlines():
         window, _, value = row.partition(" ")
         if value == marker:
             tmux("select-window", "-t", session + ":" + window)
-            return f"Opened the existing view for {name}."
+            return f"Opened the existing view for {selector}."
     launcher = str(Path(__file__).resolve().parents[1] / "orchestra")
     # An observer only needs this snapshot, including runs in a legacy or provider-specific directory.
     run_root = store.directory(state["id"]).parent
-    window = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session + ":", "-n", "worker-" + name,
+    window = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session + ":", "-n", "worker-" + (selector if pinned else name),
                   "-c", state["workspace"], "env", "ORCHESTRA_HOME=" + str(run_root), sys.executable, "-B",
-                  launcher, "worker", name, "--run", state["id"], "--watch")
+                  launcher, "worker", selector, "--run", state["id"], "--watch")
     tmux("set-option", "-w", "-t", window, "@orchestra_worker", marker)
     tmux("select-window", "-t", session + ":" + window)
-    return f"Opened the live view for {name}."
+    return f"Opened the live view for {selector}."
 
 
-def inspect_worker(store, run_id, selector, watch=False):
+def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=None):
     state = store.read(run_id)
-    name = worker_name(state, selector)
-    print(f"Worker {name}  |  Run {run_id}", flush=True)
+    target = worker_target(state, selector)
+    name = target["worker"]
+    pinned = target["id"] == selector
+
+    def show(text):
+        print(plain(text), file=stream, flush=True)
+
+    def matches(event):
+        if pinned:
+            if selector in (event.get("task"), event.get("source_task")) or selector in event.get("affected", []):
+                return True
+        elif (name in (event.get("actor"), event.get("recipient")) or
+              any(task["worker"] == name and task["id"] in event.get("affected", []) for task in state["tasks"])):
+            return True
+        request = event.get("request")
+        if event["kind"] == "error" and not request:
+            request = event.get("task")  # Older peer failures only recorded the request ID here.
+        if request:
+            for msg in state.get("peer_requests", []):
+                if msg["id"] == request:
+                    if pinned:
+                        return selector in (msg["requester"], msg.get("target_task"))
+                    return name in (msg["source"], msg["worker"])
+        return False
+
+    scope = f"Task {selector}" if pinned else "All tasks"
+    show(f"Worker {name}  |  {scope}  |  Run {run_id}")
     if watch:
-        print("Live view. Press q to close. Use tmux last-window to return to the lead.", flush=True)
-    print(plain(worker_view(state, selector)), flush=True)
-    history = [e for e in state["events"] if e.get("actor") == name and e["kind"] in ("thread", "subagent", "permission")]
+        show("Live view. Press q to close.")
+    show(worker_view(state, selector))
+    history_kinds = ("thread", "subagent", "permission", "peer_work", "recheck", "error")
+    history = [e for e in state["events"] if e["kind"] in history_kinds and matches(e)]
     for event in history[-6:]:
-        print(event_line(event), flush=True)
+        show(event_line(event))
     path = store.trace_path(run_id, name)
     position, seen = 0, len(state["events"])
     snapshot = store.directory(run_id) / "state.json"
     stamp = None
+
+    def wait_reason(task):
+        status = task_status(state, task)
+        return (task["id"], status) if status != task["status"] else None
+
+    last_wait = wait_reason(target)
 
     def traces(initial=False):
         nonlocal position
@@ -192,9 +239,10 @@ def inspect_worker(store, run_id, selector, watch=False):
                     item = json.loads(line)
                 except ValueError:
                     continue
-                rows.append(f"{item['at'][11:19]}  {item['task']}  {plain(item['text'])}")
+                if not pinned or item["task"] == selector:
+                    rows.append(f"{item['at'][11:19]}  {item['task']}  {item['text']}")
             for row in rows[-8:] if initial else rows:
-                print(row, flush=True)
+                show(row)
 
     traces(initial=True)
     if not watch:
@@ -204,7 +252,7 @@ def inspect_worker(store, run_id, selector, watch=False):
     if settings:
         tty.setcbreak(fd, termios.TCSANOW)
     try:
-        while True:
+        while stop is None or not stop.is_set():
             if fd is not None:
                 if select.select([fd], [], [], 0.3)[0] and os.read(fd, 1) in (b"", b"q", b"Q", b"\x04"):
                     return
@@ -219,21 +267,25 @@ def inspect_worker(store, run_id, selector, watch=False):
                 continue
             stamp = current
             state = store.read(run_id)
+            target = worker_target(state, selector)
+            wait = wait_reason(target)
+            if wait != last_wait:
+                show(f"{target['id']}  {task_status(state, target, elapsed=True)}")
+            last_wait = wait
             for event in state["events"][seen:]:
                 task_id = event.get("task")
-                if name not in (event.get("actor"), event.get("recipient")):
-                    if not any(t["worker"] == name and t["id"] in event.get("affected", []) for t in state["tasks"]):
-                        continue
+                if not matches(event):
+                    continue
                 if event["kind"] == "delivered":
                     task = next(t for t in state["tasks"] if t["id"] == task_id)
                     delivery = task["result"]
-                    print(plain("Delivery  " + delivery["summary"]), flush=True)
+                    show("Delivery  " + delivery["summary"])
                     for evidence in delivery["evidence"]:
-                        print(plain("  " + evidence), flush=True)
+                        show("  " + evidence)
                 else:
-                    print(event_line(event), flush=True)
+                    show(event_line(event))
                     for evidence in event.get("evidence", []):
-                        print(plain("  " + evidence), flush=True)
+                        show("  " + evidence)
             seen = len(state["events"])
     finally:
         if settings:

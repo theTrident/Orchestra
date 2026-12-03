@@ -171,17 +171,24 @@ def main():
             visible(watch_pane, "printf fixture-count")
             watch_window = tmux("display-message", "-p", "-t", watch_pane, "#{window_id}").stdout.strip()
             marker = tmux("show-option", "-wqv", "-t", watch_window, "@orchestra_worker").stdout.strip()
-            assert marker == current["id"] + "/slow"
+            assert marker == current["id"] + "/slow/T2"
+            tmux("select-window", "-t", main_window)
+            enter(pane, "/worker T2")
+            assert wait_for(viewer, "The task window was not reselected") == watch_pane
             tmux("select-window", "-t", main_window)
             enter(pane, "/worker slow")
-            assert wait_for(viewer, "The worker window was not reselected") == watch_pane
-            # A viewer left open by the previous launcher can also be selected by the new CLI.
-            tmux("set-option", "-wu", "-t", watch_window, "@orchestra_worker")
-            tmux("set-option", "-w", "-t", watch_window, "@codex_work_worker", marker)
+            name_pane = wait_for(viewer, "The worker view did not open")
+            assert name_pane != watch_pane
+            visible(name_pane, "All tasks")
+            name_window = tmux("display-message", "-p", "-t", name_pane, "#{window_id}").stdout.strip()
+            # A worker-following window created by the previous launcher is still reusable.
+            tmux("set-option", "-wu", "-t", name_window, "@orchestra_worker")
+            tmux("set-option", "-w", "-t", name_window, "@codex_work_worker", current["id"] + "/slow")
             tmux("select-window", "-t", main_window)
             enter(pane, "/worker slow")
-            assert wait_for(viewer, "The legacy worker window was not reselected") == watch_pane
-            assert len(tmux("list-windows", "-t", "virtual").stdout.splitlines()) == 2
+            assert wait_for(viewer, "The legacy worker window was not reselected") == name_pane
+            tmux("send-keys", "-t", name_pane, "q")
+            wait_for(lambda: len(tmux("list-windows", "-t", "virtual").stdout.splitlines()) == 2, "The name view did not close")
             tmux("send-keys", "-t", pane, "-l", "Review lot Z")
             visible(pane, "Review lot Z")
             (folder / "release").touch()

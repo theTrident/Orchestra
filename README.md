@@ -70,16 +70,19 @@ The lead chooses how much help it needs by default. For a short walkthrough it c
 | `/after tests build` | Make the tests worker use the build worker's delivery. Worker names and task IDs both work. |
 | `/evidence T1` or `/evidence T1 --check` | Read the exact delivery, or compare its required checks with the current inputs. |
 | `/report` | Read the saved handoff, including checkpoints, evidence, decisions, and revised deliveries. |
-| `/workers` or `/status` | Read progress directly in the main window. Status includes saved checkpoints, pending inputs, and the queue count. |
-| `/worker build` or `/worker T1` | Open a live, read-only tmux window for that worker. Reopening it selects the same window. Press `q` to close it, or use the tmux prefix followed by `l` to switch back. |
+| `/workers` or `/status` | See who is working and what a queued job is waiting for. The elapsed time is for the current blocker. `/status` also shows checkpoints and the assignment queue count. |
+| `/worker build` or `/worker T1` | Follow the named worker across jobs, or pin the view to the single task `T1`. Both views are read-only. |
 
-The worker view shows its assignment, reported commands and output, checkpoints, peer exchanges and delivery evidence. Outside tmux, `/worker` shows a snapshot. Use `orchestra worker NAME --watch` in another terminal for a live view. `/help` lists the in-session commands.
+In a regular WSL or Linux terminal, `/worker T1` opens live activity in the same terminal. Press `q` to return to the lead. When the lead needs a decision, the running view returns to the question automatically. In tmux, the command opens or reuses a separate window for that selector. Press `q` to close it or use the tmux prefix followed by `l` to switch back.
+
+With redirected input or output, `/worker T1` prints a snapshot. From a second terminal, use `orchestra worker T1` for a snapshot or add `--watch` to follow commands, checkpoints, peer exchanges and deliveries. `/help` lists the in-session commands.
 
 In a split tmux pane, prompts wrap to the available width and short windows use tighter spacing. Earlier activity stays in scrollback, and commands in the conclusion keep their spacing for copying. Set `NO_COLOR=1` for a static monochrome display.
 
 | To | Run |
 | --- | --- |
 | Practice with a fictional task offline | `orchestra demo` |
+| Identify the installed checkout when sharing a bug report | `orchestra --version` |
 | Export the saved handoff as Markdown | `orchestra report > handoff.md` |
 | Check progress from another pane in the same directory | `orchestra status` |
 | Answer a pending decision or give a saved team its next task | `orchestra resume` |
@@ -103,11 +106,13 @@ All sessions use the directory specified by `--workspace`. It defaults to the di
 
 Each run creates one lead session. Each worker name maps to a Codex thread ID or an Antigravity conversation ID. Automatic teams can run four workers concurrently. A job can depend on a sibling from the first dispatch or gain a dependency during execution. It receives the full upstream delivery. A completed delivery stays in the history when a revised check is needed.
 
-Each worker delivers when its own assigned checks pass. The lead gathers the team's results. A worker that discovers a dependency mid-task can save its progress and request a named worker's delivery. The scheduler forwards the recorded result as an input as soon as it is available. A question that needs fresh analysis or partial findings goes to the peer's own thread and resumes the requester with its reply. A running worker finishes its current turn before it picks up an update.
+A worker that discovers a dependency mid-task can save its progress and request a named worker's delivery. The scheduler forwards the recorded result as an input as soon as it is available. A question that needs fresh analysis or partial findings goes to the peer's own thread and resumes the requester with its reply. A running worker finishes its current turn before it picks up an update.
 
 For parallel work, the lead declares the files, directories or named resources (such as `@test-device`) that each worker reads or writes. The scheduler allows concurrent readers and makes a writer wait for conflicting access within the same team. Acceptance files automatically count as reads. Separate teams and tools launched outside Orchestra can still change those files.
 
 For verifiable work, the lead can name required checks and the files or operator decisions they cover. The worker supplies the method, observation and outcome. Orchestra records SHA-256 digests of relevant regular files and verifies the recorded inputs before the lead concludes. A revised upstream delivery can invalidate downstream evidence even if its original observation was accurate. The lead can request a recheck, ask you for a decision, or close the assignment with outstanding checks listed explicitly.
+
+For a build-and-test handoff, ask one worker to edit the files and another to verify the delivered version. In the same dispatch, the lead puts the output checks on the writer and names it in the dependent verifier's `verify_outputs_of`. Orchestra records the files and decisions at delivery and compares them with the verifier's observations. A fresh recheck with explicit reads and an empty write list lets other readers share the original file scope.
 
 On subsequent assignments the lead receives summaries of older deliveries and can request the full records by ID. The worker receives complete deliveries for its declared inputs. You can inspect the same records from the shell.
 

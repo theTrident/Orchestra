@@ -13,6 +13,9 @@ from engineering import native
 from engineering.common import Checks, command, read, sha, write
 
 PROJECT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT))
+from orchestra_core.evidence import describe_issues, review_issues
+
 SCENARIOS = ("dma", "telemetry")
 
 
@@ -67,6 +70,8 @@ def workflow_path(state, case, roles, receipt=None):
     checks.check("operator_decision", any(q["answer"] for q in state["questions"]) and state["phase"]=="done", str(state["phase"]))
     checks.check("accepted_assignment", state["phase"] == "done" and not state.get("error")
                  and state.get("acceptance_status") != "incomplete", state.get("result", ""))
+    issues = review_issues(state)
+    checks.check("current_evidence", not issues, describe_issues(issues))
     if case == "dma":
         parent = state["workers"].get(verifier, {}).get("thread")
         checks.check("nested_qa", native.verified(receipt, parent), f"missing verified child of {parent}")
@@ -174,7 +179,6 @@ def main():
         raise RuntimeError("The run did not ask for a release policy. See transcript.log.")
     q=state["questions"][-1]
     if args.case == "dma":
-        sys.path.insert(0, str(PROJECT))
         from orchestra_core.backend import codex_bin
         native.capture(root, state["workers"][spec.ROLES[2]]["thread"], codex_bin())
     print(q["text"],*q["options"],q["recommendation"],sep="\n",flush=True)

@@ -26,6 +26,18 @@ class Terminal(unittest.TestCase):
         self.assertEqual(reply.returncode == 0, ok, reply.stderr)
         return reply.stdout
 
+    def test_version_identifies_the_installed_checkout_from_another_directory(self):
+        subprocess.run(["git", "init", "-q", self.tmp.name], check=True)
+        self.env["GIT_DIR"] = str(Path(self.tmp.name) / ".git")
+        self.env["GIT_OBJECT_DIRECTORY"] = str(Path(self.tmp.name) / "foreign-objects")
+        current = self.call("--version").strip()
+        self.assertTrue(current.startswith("Orchestra "))
+        self.assertEqual(self.invoke("--version", command=str(ROOT / "codex-work")).stdout.strip(), current)
+        if (ROOT / ".git").exists():
+            head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+            self.assertIn(head[:7], current)
+        self.assertFalse(Path(self.env["ORCHESTRA_HOME"]).exists())
+
     def test_public_batch_entry_and_stale_reply(self):
         text = self.call("demo", "--batch")
         run = re.search(r"Run ID  ([0-9a-f]+)", text).group(1)

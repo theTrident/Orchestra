@@ -49,7 +49,7 @@ class LiveInput:
 
     def submit(self, line, assignment):
         try:
-            message = inspection(self.runner.store, self.runner.state["id"], line, active=True)
+            message = inspection(self.runner.store, self.runner.state["id"], line, active=True, inline=self.view.observe_worker)
             if message is None:
                 message = self.runner.submit(line, expected_assignment=assignment)
         except StaleDraft as exc:

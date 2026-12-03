@@ -122,5 +122,8 @@ class Verifier(unittest.TestCase):
         result = workflow_path(state, "dma", roles)
         self.assertGreaterEqual(result["failures"], 4)
         self.assertEqual(result["counts"]["accepted_assignment"]["passed"], 1)
+        state.update(goals=["Verify a changed artifact"], workspace=".", tasks=[dict(
+            id="T1", worker="qa", status="done", inputs=[], acceptance=[dict(criterion="Quantity", files=[], decisions=[])])])
+        self.assertEqual(workflow_path(state, "dma", roles)["counts"]["current_evidence"]["failed"], 1)
         state["acceptance_status"] = "incomplete"
         self.assertEqual(workflow_path(state, "dma", roles)["counts"]["accepted_assignment"]["failed"], 1)

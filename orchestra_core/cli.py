@@ -10,7 +10,8 @@ from .demo import GOAL, seating_goal
 from .engine import Runner
 from .store import Store, WorkflowError
 from .terminal import Terminal
-from .watch import evidence_view, inspect_worker, inspection
+from .version import checkout_version
+from .watch import evidence_view, inspect_worker, inspection, task_status
 
 PHASE = {"lead": "Lead working", "workers": "Workers running", "waiting": "Awaiting your decision", "done": "Completed"}
 
@@ -39,6 +40,7 @@ def team_options(command, dest):
 
 def parser():
     p = argparse.ArgumentParser(prog="orchestra", description="Run orchestra in your project and describe a task to the lead.")
+    p.add_argument("--version", action="store_true", help="Show the version of this Orchestra checkout")
     team_options(p, "prompt_workers")
     sub = p.add_subparsers(dest="cmd")
     start = sub.add_parser("start", help="Start a workflow with real provider sessions")
@@ -112,7 +114,7 @@ def show(state, interactive=False):
         for task in state["tasks"]:
             result = task.get("result") or {}
             sources = " <- " + ", ".join(task["inputs"]) if task["inputs"] else ""
-            print(f"  {task['id']} [{task['status']}] {task['worker']}{sources}  {result.get('summary') or task['instruction']}")
+            print(f"  {task['id']} [{task_status(state, task, elapsed=True)}] {task['worker']}{sources}  {result.get('summary') or task['instruction']}")
     if state["error"]:
         print(f"Last error   {state['error']}")
     if state["phase"] == "waiting":
@@ -236,11 +238,17 @@ def interact(drive, store, state, terminal):
             continue
         command, _, arg = text.partition(" ")
         try:
-            message = inspection(store, state["id"], text, active=False)
+            message = inspection(store, state["id"], text, active=False, inline=terminal.observe_worker if terminal else None)
         except (OSError, WorkflowError) as exc:
             message = str(exc)
         if message is not None:
-            print(message)
+            if message:
+                print(message)
+            elif command == "/worker":
+                snapshot = store.read(state["id"])
+                if snapshot["phase"] in ("waiting", "done"):
+                    state = snapshot
+                    prompt = next_prompt(state, terminal)
             continue
         if command in ("/next", "/lead", "/after"):
             try:
@@ -298,6 +306,9 @@ def report_interactive(event):
 def main(argv=None):
     p = parser()
     args = p.parse_args(argv)
+    if args.version:
+        print(checkout_version())
+        return 0
     requested = args.prompt_workers
     provider = args.prompt_backend
     run_id = None

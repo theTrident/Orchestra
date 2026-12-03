@@ -1,8 +1,11 @@
 """The only model-controlled operations understood by the scheduler."""
 import re
+from graphlib import TopologicalSorter
+from pathlib import Path
 
 from .coordination import plan_jobs
 from .evidence import describe_issues, review_issues
+from .resources import combine_resources, conflicts
 from .store import WorkflowError
 
 
@@ -18,7 +21,8 @@ TEXT = {"type": "string"}
 RESOURCE_ACCESS = obj({"read": array(TEXT), "write": array(TEXT)})
 CRITERION = obj({"criterion": TEXT, "files": array(TEXT), "decisions": array(TEXT)})
 JOB = obj({"worker": TEXT, "instruction": TEXT, "inputs": array(TEXT),
-           "resources": RESOURCE_ACCESS, "acceptance": array(CRITERION), "recheck": TEXT})
+           "resources": RESOURCE_ACCESS, "acceptance": array(CRITERION), "recheck": TEXT,
+           "verify_outputs_of": array(TEXT)})
 LEAD = obj({"action": {"type": "string", "enum": ["delegate", "ask", "finish", "finish_incomplete", "adjust", "recall"]},
             "message": TEXT, "references": array(TEXT), "jobs": array(JOB), "options": array(TEXT), "recommendation": TEXT})
 CHECK = obj({"criterion": TEXT, "outcome": {"type": "string", "enum": ["pass", "fail", "not_run"]},
@@ -37,12 +41,69 @@ def shape(value, schema):
     return isinstance(value, str) and ("enum" not in schema or value in schema["enum"])
 
 
+def _assign_verifiers(state, jobs, planned, live):
+    """Assign checks on a producer's mutable files to a declared downstream verifier."""
+    verifying = [job for job in jobs if job["verify_outputs_of"]]
+    if not verifying:
+        return
+    previous_ids = {t["id"] for t in state["tasks"]}
+    fresh = {t["worker"]: t for t in planned.values()
+             if t["id"] not in previous_ids}
+    graph = {tid: t["inputs"] for tid, t in planned.items()}
+    ancestors = {}
+    for tid in TopologicalSorter(graph).static_order():
+        deps = graph.get(tid, ())
+        ancestors[tid] = set(deps).union(*(ancestors[ref] for ref in deps))
+
+    for job in verifying:
+        verifier = fresh.get(job["worker"])
+        if live or not verifier:
+            raise WorkflowError("Use verify_outputs_of when dispatching new jobs together.")
+        claims = verifier.get("resources", {})
+        for worker in job["verify_outputs_of"]:
+            writer = fresh.get(worker.removeprefix("@"))
+            if not writer or writer["id"] not in ancestors[verifier["id"]]:
+                raise WorkflowError(f"Verifier {job['worker']} needs a dependency on the new producer {worker}.")
+            assigned = False
+            for check in writer.get("acceptance", []):
+                label = check["criterion"]
+                files = combine_resources(state["workspace"], {}, {}, check["files"])
+                if not conflicts(writer.get("resources", {}), files):
+                    continue
+                if label in writer.get("output_verifiers", {}):
+                    raise WorkflowError(f"Choose one owner for {worker}'s output check {label!r}.")
+                if conflicts(claims, files) or not all(
+                        any(Path(name).is_relative_to(root) for root in claims.get("read", []))
+                        for name in files["read"]):
+                    raise WorkflowError(f"Verifier {job['worker']} must declare read access to every file "
+                                        f"and leave that scope read-only for {worker}'s check {label!r}.")
+                for tid, other in planned.items():
+                    if (tid in (writer["id"], verifier["id"]) or tid in ancestors[writer["id"]]
+                            or verifier["id"] in ancestors[tid]):
+                        continue
+                    if conflicts(other.get("resources", {}), files):
+                        raise WorkflowError(f"Order {other['worker']}'s writes before {worker} or after "
+                                            f"{job['worker']} to preserve the output for {label!r}.")
+                existing = verifier.setdefault("acceptance", [])
+                same = next((c for c in existing if c["criterion"] == label), None)
+                if same is not None and same != check:
+                    raise WorkflowError(f"Give {job['worker']}'s different acceptance scopes distinct labels: {label!r}.")
+                if same is None:
+                    existing.append(check)
+                writer.setdefault("output_verifiers", {})[label] = verifier["id"]
+                assigned = True
+            if not assigned:
+                raise WorkflowError(f"No criteria on {worker} cover its declared writes. Declare the output file and "
+                                    "its acceptance scope, or remove this producer from verify_outputs_of.")
+
+
 def validate_lead(action, state, live=False):
     if isinstance(action, dict):
         action = {"references": [], **action}
     if isinstance(action, dict) and isinstance(action.get("jobs"), list):
         # Older providers and local commands only supplied worker, instruction, and inputs.
-        jobs = [{"resources": {"read": [], "write": []}, "acceptance": [], "recheck": "", **job}
+        jobs = [{"resources": {"read": [], "write": []}, "acceptance": [], "recheck": "",
+                 "verify_outputs_of": [], **job}
                 if isinstance(job, dict) else job for job in action["jobs"]]
         action = dict(action, jobs=jobs)
     if not shape(action, LEAD) or not action["message"].strip():
@@ -80,7 +141,9 @@ def validate_lead(action, state, live=False):
             raise WorkflowError(f"The operator requested exactly {size} workers in the first dispatch")
         if len(roster | names) > size:
             raise WorkflowError(f"Reuse the existing team of {size} named workers")
-    return plan_jobs(state, jobs, live) if jobs else {}
+    planned = plan_jobs(state, jobs, live) if jobs else {}
+    _assign_verifiers(state, jobs, planned, live)
+    return planned
 
 
 def validate_worker(reply):

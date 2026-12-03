@@ -45,9 +45,15 @@ def _overlap(left, right):
     return Path(left).is_relative_to(right) or Path(right).is_relative_to(left)
 
 
+def resource_conflict(requested, held):
+    """Return the first conflicting access pair in requested, held order."""
+    for want, owner in (("write", "write"), ("write", "read"), ("read", "write")):
+        for path in requested.get(want, ()):
+            for occupied in held.get(owner, ()):
+                if _overlap(path, occupied):
+                    return want, path, owner, occupied
+    return None
+
+
 def conflicts(left, right):
-    for writer, other in ((left, right), (right, left)):
-        for path in writer.get("write", ()):
-            if any(_overlap(path, key) for mode in ("write", "read") for key in other.get(mode, ())):
-                return True
-    return False
+    return resource_conflict(left, right) is not None
