@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .antigravity import Antigravity
 from .backend import Codex
-from .coordination import commit_jobs, delivery_input, find_task
+from .coordination import check_plan_dependencies, commit_jobs, delivery_input, find_task
 from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
 from .history import lead_history, recall
@@ -483,13 +483,20 @@ class Runner:
                     target_task = find_task(state, "@" + target)
                     if target == name or target_task is None:
                         raise WorkflowError("Choose a distinct named teammate for a peer request")
-                    requests = state.setdefault("peer_requests", [])
-                    msg = dict(id=f"P{len(requests)+1}", requester=task["id"], source=name, worker=target,
-                               target_task=target_task["id"], question=reply["summary"], evidence=reply["evidence"], status="ready")
-                    requests.append(msg)
-                    task.update(status="waiting_peer", checkpoint=reply)
-                    self.event("peer_ask", f"{name} -> {target}  {reply['summary']}", actor=name, task=task["id"], request=msg["id"], recipient=target)
-                elif reply["outcome"] == "checkpoint":
+                    try:
+                        check_plan_dependencies(state, {task["id"]: task}, peer_edge=(task["id"], target_task["id"]))
+                    except WorkflowError as exc:
+                        reply = dict(outcome="needs_input", peer="", summary=f"{reply['summary']} ({target}). {exc}",
+                                     evidence=reply["evidence"])
+                    else:
+                        requests = state.setdefault("peer_requests", [])
+                        msg = dict(id=f"P{len(requests)+1}", requester=task["id"], source=name, worker=target,
+                                   target_task=target_task["id"], question=reply["summary"], evidence=reply["evidence"], status="ready")
+                        requests.append(msg)
+                        task.update(status="waiting_peer", checkpoint=reply)
+                        self.event("peer_ask", f"{name} -> {target}  {reply['summary']}", actor=name, task=task["id"], request=msg["id"], recipient=target)
+                        return
+                if reply["outcome"] == "checkpoint":
                     if task.get("checkpoint") == reply:
                         raise WorkflowError("A worker repeated its checkpoint without new evidence.")
                     task.update(status="ready", checkpoint=reply)

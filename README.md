@@ -87,6 +87,8 @@ In a split tmux pane, prompts wrap to the available width and short windows use 
 | Check progress from another pane in the same directory | `orchestra status` |
 | Answer a pending decision or give a saved team its next task | `orchestra resume` |
 
+In a tagged checkout, `--version` shows the nearest version tag, the number of commits since that tag and the current commit. Tracked edits add `-dirty`. A Git source archive identifies its commit.
+
 In the offline demo, two workers check quotes and an analyst compares them. Type `1` for budget or `2` for capacity. After the decision, enter `/quit` and leave the terminal. From the same directory, run `orchestra resume` and enter `125` as the guest count for a new exhibition. The original quote workers check both venues and the same analyst reports that Teal is short by 25 seats and Orange has 15 spare seats.
 
 For a task using real workers, try this prompt.

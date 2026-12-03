@@ -13,6 +13,48 @@ def check_dependencies(graph):
         raise WorkflowError("Circular task dependency: " + " -> ".join(exc.args[1])) from exc
 
 
+def check_plan_dependencies(state, planned, *, peer_edge=None):
+    tasks = {t["id"]: t for t in state["tasks"]}
+    tasks.update(planned)
+    if peer_edge is None:
+        check_dependencies({tid: t.get("inputs", []) for tid, t in tasks.items()})
+    rechecks = [t for t in tasks.values() if t.get("supersedes") and t["status"] != "done"]
+    if not rechecks:
+        return
+    # A previous version is context for its replacement. Ordinary inputs and
+    # attributable peer replies are evidence the new delivery would rely on.
+    sources = {tid: [ref for ref in t.get("inputs", []) if ref != t.get("supersedes")] for tid, t in tasks.items()}
+    for msg in state.get("peer_requests", []):
+        if msg.get("target_task") and (msg["status"] in ("ready", "running") or
+                                      (msg["status"] == "done" and "source_revision" in msg)):
+            sources[msg["requester"]].append(msg["target_task"])
+    if peer_edge:
+        requester, target = peer_edge
+        sources[requester].append(target)
+    for task in rechecks:
+        lineage = set()
+        previous = task.get("supersedes")
+        while previous:
+            lineage.add(previous)
+            previous = tasks[previous].get("supersedes")
+        stack = [(ref, ref) for ref in sources[task["id"]]]
+        visited = set()
+        conflict = None
+        while stack:
+            source, direct = stack.pop()
+            if source in visited:
+                continue
+            visited.add(source)
+            if source in lineage:
+                conflict = (direct, source)
+            stack.extend((ref, direct) for ref in sources[source])
+        if conflict and (task["id"] in planned or not visited.isdisjoint(planned)):
+            direct, obsolete = conflict
+            raise WorkflowError(f"{task['id']} cannot use {direct} as a formal input because it relies on "
+                                f"{obsolete}, a version this recheck replaces. Recall the earlier reports for context "
+                                "and recheck their consumers after the revised delivery.")
+
+
 def plan_jobs(state, jobs, live=False):
     tasks = state["tasks"]
     assignment = len(state["goals"])
@@ -88,8 +130,7 @@ def plan_jobs(state, jobs, live=False):
                     updated["revision"] = by_id[item["id"]].get("revision", 0) + 1
                 planned[item["id"]] = updated
 
-    graph = {tid: t.get("inputs", []) for tid, t in {**by_id, **planned}.items()}
-    check_dependencies(graph)
+    check_plan_dependencies(state, planned)
     return {tid: task for tid, task in planned.items() if task != by_id.get(tid)}
 
 
@@ -101,9 +142,7 @@ def delivery_input(state, task, worker):
     tid = source["id"]
     if tid in task["inputs"]:
         raise WorkflowError(f"The delivery from {tid} is already in this worker's inputs.")
-    graph = {t["id"]: t["inputs"] for t in state["tasks"]}
-    graph[task["id"]] = [*task["inputs"], tid]
-    check_dependencies(graph)
+    check_plan_dependencies(state, {task["id"]: dict(task, inputs=[*task["inputs"], tid])})
     return tid
 
 

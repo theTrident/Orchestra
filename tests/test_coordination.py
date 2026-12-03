@@ -7,7 +7,7 @@ from copy import deepcopy
 from io import StringIO
 from pathlib import Path
 
-from orchestra_core.coordination import commit_jobs
+from orchestra_core.coordination import commit_jobs, delivery_input
 from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.protocol import validate_lead
@@ -310,3 +310,78 @@ class Coordination(unittest.TestCase):
         self.assertEqual(attempts, ["P1", "P1"])
         self.assertEqual(s["tasks"][0], before["tasks"][0])
         self.assertEqual(s["goals"], ["Review the order", "Check the next order"])
+
+    def test_recheck_recalls_downstream_findings_then_dispatches_a_valid_pair(self):
+        case = self
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "worker":
+                    return result("Observed " + ctx["task_id"])
+                if not ctx["tasks"]:
+                    return action("delegate", "Prepare the first order",
+                                  [job("build", "Count cards"), job("audit", "Audit count", "@build")])
+                if len(ctx["tasks"]) == 2:
+                    if "plan_feedback" not in ctx:
+                        return action("delegate", "Revise using the old audit",
+                                      [dict(job("build", "Revise count", "T2"), recheck="T1")])
+                    case.assertRegex(ctx["plan_feedback"], r"T3 cannot use T2.*relies on T1.*Recall")
+                    if "recalled" not in ctx:
+                        return dict(action("recall", "Read the old audit"), references=["T2"])
+                    case.assertEqual(ctx["recalled"]["T2"]["result"]["summary"], "Observed T2")
+                    return action("delegate", "Recount and audit the revised order",
+                                  [dict(job("build", "Recount"), recheck="T1"),
+                                   dict(job("audit", "Inspect the revised count", "@build"), recheck="T2")])
+                return action("finish", "Revised order audited")
+        state = Runner(self.store, backend=Model()).drive(self.run_id)
+        self.assertEqual(state["result"], "Revised order audited")
+        self.assertEqual([t["inputs"] for t in state["tasks"]], [[], ["T1"], ["T1"], ["T2", "T3"]])
+        self.assertEqual(sum(e["kind"] == "work" for e in state["events"]), 4)
+
+    def test_recheck_traces_peer_inputs_across_versions_and_excludes_history_links(self):
+        state = self.store.read(self.run_id)
+        state.pop("team_size")
+        def delivered(tid, name, inputs, **fields):
+            return dict(id=tid, worker=name, instruction="Review order", status="done", inputs=inputs, **fields)
+        state["tasks"] = [delivered("T1", "build", []), delivered("T2", "audit", []),
+                          delivered("T3", "relay", ["T2"]), delivered("T4", "build", ["T1"], supersedes="T1"),
+                          delivered("T5", "audit", ["T2"], supersedes="T2")]
+        state["peer_requests"] = [dict(status="done", requester="T2", target_task="T1", source_revision=0)]
+        def plan(worker, source, **fields):
+            return validate_lead(action("delegate", "Recount the inventory",
+                                        [dict(job(worker, "Check order", source), **fields)]), state)
+        with self.assertRaisesRegex(WorkflowError, r"T6 cannot use T3.*relies on T1"):
+            plan("build", "T3", recheck="T4")
+        # Older records without a source revision are historical observations.
+        old_peer = state["peer_requests"][0]
+        del old_peer["source_revision"]
+        self.assertIn("T3", plan("build", "T3", recheck="T4")["T6"]["inputs"])
+        old_peer["source_revision"] = 0
+        self.assertEqual(plan("archive", "T3")["T6"]["inputs"], ["T3"])
+        planned = plan("build", "T5", recheck="T4")
+        self.assertEqual(planned["T6"]["inputs"], ["T4", "T5"])
+        commit_jobs(state, planned)
+        with self.assertRaisesRegex(WorkflowError, r"T6 cannot use T3"):
+            delivery_input(state, state["tasks"][-1], "relay")
+
+    def test_rechecking_worker_cannot_request_its_own_stale_downstream_as_a_peer(self):
+        case = self
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "worker":
+                    if ctx["task_id"] == "T3":
+                        return dict(outcome="ask_peer", peer="audit", summary="Read the old audit", evidence=["32 cards"])
+                    return result("Checked order")
+                if not ctx["tasks"]:
+                    return action("delegate", "Prepare and audit",
+                                  [job("build", "Count"), job("audit", "Check", "@build")])
+                if len(ctx["tasks"]) == 2:
+                    return action("delegate", "Inspect revised count", [dict(job("build", "Recount"), recheck="T1")])
+                if len(ctx["tasks"]) == 3:
+                    reply = ctx["tasks"][-1]["result"]
+                    case.assertEqual((reply["outcome"], reply["evidence"]), ("needs_input", ["32 cards"]))
+                    case.assertRegex(reply["summary"], r"T3 cannot use T2.*relies on T1")
+                    return action("delegate", "Check the current count", [dict(job("audit", "Recheck"), recheck="T2")])
+                return action("finish", "Order reviewed")
+        state = Runner(self.store, backend=Model()).drive(self.run_id)
+        self.assertEqual(state["result"], "Order reviewed")
+        self.assertFalse(state.get("peer_requests"))
