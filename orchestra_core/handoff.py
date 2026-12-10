@@ -30,6 +30,8 @@ def handoff_report(state):
     goals = state["goals"]
     rows = ["# Workflow handoff", "",
             f"Provider {state['backend']} | Status {state['phase']}", ""]
+    if state.get("worker_backends"):
+        _field(rows, "Worker providers", ", ".join(f"{name}={provider}" for name, provider in state["worker_backends"].items()))
     _field(rows, "Workspace", ".")
     _field(rows, "Run error", state.get("error"))
     for question in sorted(state["questions"], key=lambda q: bool(q.get("answer") or q.get("superseded"))):

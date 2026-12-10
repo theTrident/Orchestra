@@ -146,6 +146,28 @@ def delivery_input(state, task, worker):
     return tid
 
 
+def plan_notices(state, assignment, task, outgoing):
+    """Resolve all recipients before committing any part of the worker's reply."""
+    if not outgoing:
+        return []
+    previous = state.get("worker_notices", [])
+    revision = task.get("revision", 0)
+    seen = {(n["recipient"], n["text"]) for n in previous
+            if n["assignment"] == assignment and n["source_task"] == task["id"] and n["source_revision"] == revision}
+    planned = []
+    for notice in outgoing:
+        recipient, text = notice["recipient"].strip(), notice["text"].strip()
+        if recipient == task["worker"] or recipient not in state["workers"]:
+            raise WorkflowError(f"Cannot send a notice to {recipient!r}. Choose another named worker on this team.")
+        if (recipient, text) in seen:
+            continue
+        seen.add((recipient, text))
+        planned.append(dict(id=f"N{len(previous) + len(planned) + 1}", assignment=assignment,
+                            sender=task["worker"], source_task=task["id"], source_revision=revision,
+                            recipient=recipient, text=text, received=False))
+    return planned
+
+
 def commit_jobs(state, planned):
     existing = {t["id"]: t for t in state["tasks"]}
     for tid, task in planned.items():

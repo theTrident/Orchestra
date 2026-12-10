@@ -270,15 +270,34 @@ class Coordination(unittest.TestCase):
         self.assertEqual(s["tasks"][1]["inputs"], ["T3"])
         self.assertEqual(s["tasks"][2]["supersedes"], "T1")
 
+    def test_first_dispatch_uses_every_configured_worker(self):
+        run = self.store.create("Review the order", self.store.root.parent, "codex",
+                                worker_backends={"writer": "codex", "reviewer": "agy"})
+        state = self.store.read(run)
+        writer = job("writer", "Draft the order")
+        alternate = action("delegate", "Choose reviewers", [writer, job("auditor", "Review")])
+        with self.assertRaisesRegex(WorkflowError, "configured workers"):
+            validate_lead(alternate, state)
+        with self.assertRaisesRegex(WorkflowError, "exactly 2 workers"):
+            validate_lead(action("delegate", "Draft the order", [writer]), state)
+        self.assertEqual(state["workers"], {})
+        self.assertEqual(state["tasks"], [])
+        # A size-only team leaves naming the workers to the lead.
+        self.assertEqual(len(validate_lead(alternate, self.store.read(self.run_id))), 2)
+
     def test_retry_recovers_peer_request_without_repeating_a_completed_delivery(self):
         attempts = []
         def work(ctx):
             if "peer_request" in ctx:
                 attempts.append(ctx["peer_request"]["id"])
                 if len(attempts) == 1:
+                    self.assertNotIn("recovery", ctx)
                     first.submit("/next Check the next order")
                     raise WorkflowError("Interrupted peer response")
+                self.assertEqual(ctx["recovery"]["turn_id"], ctx["peer_request"]["id"])
+                self.assertEqual(ctx["task_id"], "T1")
                 return result("Eight blue cards", "8")
+            self.assertNotIn("recovery", ctx)
             if ctx["worker"] == "blue": return result("Counted blue cards", "8")
             if ctx["peer_replies"]: return result("Checked together")
             return dict(outcome="ask_peer", peer="blue", summary="How many blue cards?", evidence=["red count"])

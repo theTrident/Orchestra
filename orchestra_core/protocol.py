@@ -1,12 +1,11 @@
 """The only model-controlled operations understood by the scheduler."""
-import re
 from graphlib import TopologicalSorter
 from pathlib import Path
 
 from .coordination import plan_jobs
 from .evidence import describe_issues, review_issues
 from .resources import combine_resources, conflicts
-from .store import WorkflowError
+from .store import WORKER_NAME, WorkflowError
 
 
 def obj(properties):
@@ -27,8 +26,9 @@ LEAD = obj({"action": {"type": "string", "enum": ["delegate", "ask", "finish", "
             "message": TEXT, "references": array(TEXT), "jobs": array(JOB), "options": array(TEXT), "recommendation": TEXT})
 CHECK = obj({"criterion": TEXT, "outcome": {"type": "string", "enum": ["pass", "fail", "not_run"]},
              "observation": TEXT})
+NOTICE = obj({"recipient": TEXT, "text": TEXT})
 WORKER = obj({"outcome": {"type": "string", "enum": ["done", "needs_input", "checkpoint", "ask_peer", "use_delivery"]},
-              "summary": TEXT, "evidence": array(TEXT), "peer": TEXT, "checks": array(CHECK)})
+              "summary": TEXT, "evidence": array(TEXT), "peer": TEXT, "checks": array(CHECK), "notices": array(NOTICE)})
 
 
 def shape(value, schema):
@@ -129,11 +129,14 @@ def validate_lead(action, state, live=False):
     names = set()
     for job in jobs:
         name = job["worker"]
-        if not re.fullmatch(r"[\w-]{1,48}", name) or name in names or not job["instruction"].strip():
+        if not WORKER_NAME.fullmatch(name) or name in names or not job["instruction"].strip():
             raise WorkflowError("Invalid worker name, instruction, or input task IDs. Each worker can receive one job per batch.")
         names.add(name)
     size = state.get("team_size")
     if size is not None:
+        configured = state.get("worker_backends")
+        if configured and names.difference(configured):
+            raise WorkflowError("Assign jobs to the configured workers: " + ", ".join(configured))
         if size == 0 and jobs:
             raise WorkflowError("Solo mode uses the lead session. Complete the task directly or ask the operator.")
         roster = set(state["workers"])
@@ -148,10 +151,12 @@ def validate_lead(action, state, live=False):
 
 def validate_worker(reply):
     if isinstance(reply, dict):
-        reply = {"checks": [], **reply}
+        reply = {"checks": [], "notices": [], **reply}
     if isinstance(reply, dict) and "peer" not in reply and reply.get("outcome") in ("done", "needs_input"):
         reply = dict(reply, peer="")
     if (not shape(reply, WORKER) or not reply["summary"].strip()
             or any(not check["observation"].strip() for check in reply["checks"])
             or bool(reply["peer"].strip()) != (reply["outcome"] in ("ask_peer", "use_delivery"))):
         raise WorkflowError("The worker returned an incomplete delivery")
+    if any(not notice["recipient"].strip() or not notice["text"].strip() for notice in reply["notices"]):
+        raise WorkflowError("Each notice needs a worker name and a message")

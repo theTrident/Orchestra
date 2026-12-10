@@ -14,13 +14,90 @@ from pathlib import Path
 from unittest.mock import patch
 
 from orchestra_core.store import Store
-from orchestra_core.watch import inspect_worker, inspection
+from orchestra_core.watch import inspect_worker, inspection, status_attention
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkerViews(unittest.TestCase):
+    def test_trace_keeps_eight_matching_rows_then_streams_complete_new_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state")
+            run = store.create("Check build output", folder, "demo")
+            state = store.read(run)
+            state["phase"] = "workers"
+            state["workers"] = {"build": {"thread": "build"}}
+            for tid in ("T1", "T2"):
+                state["tasks"].append(dict(id=tid, worker="build", inputs=[], instruction="Compile", status="running"))
+            store.save(state)
+            path = store.trace_path(run, "build")
+            def row(tid, text):
+                return (json.dumps(dict(at=state["created"], task=tid, text=text), ensure_ascii=False) + "\n").encode()
+            history = [f"build-history-{i}" for i in range(12)]
+            live = ["build-live-✓", *(f"build-live-{i}" for i in range(10))]
+            first = row("T1", live[0])
+            split = first.index("✓".encode()) + 1
+            with path.open("wb") as writer:
+                for text in history:
+                    writer.write(row("T1", text))
+                    writer.write(row("T2", "other task"))
+                writer.write(first[:split])
+            output = StringIO()
+            def finish_write(_delay):
+                with path.open("ab") as writer:
+                    writer.write(first[split:])
+                    for text in live[1:]:
+                        writer.write(row("T1", text))
+                state["phase"] = "done"
+                store.save(state)
+            with patch.object(sys, "stdin", StringIO()), patch("orchestra_core.watch.time.sleep", side_effect=finish_write):
+                inspect_worker(store, run, "T1", watch=True, stream=output)
+            emitted = [line.split("  T1  ", 1)[1] for line in output.getvalue().splitlines() if "  T1  " in line]
+            self.assertEqual(emitted, history[-8:] + live)
+            self.assertNotIn("other task", output.getvalue())
+
+    def test_attention_shows_each_failed_turn_and_ignores_old_errors(self):
+        state = dict(phase="workers", lead={"status": "error"}, error="last provider error",
+                     tasks=[dict(id="T1", worker="build", status="error"),
+                            dict(id="T2", worker="test", status="ready", error="previous attempt")],
+                     peer_requests=[dict(id="P1", worker="review", status="error", target_task="T4"),
+                                    dict(id="P2", worker="audit", status="ready", error="previous attempt")])
+        text = "\n".join(status_attention(state))
+        for current in ("lead", "T1", "build", "P1", "review"):
+            self.assertIn(current.lower(), text.lower())
+        self.assertIn("/worker T4", text)
+        self.assertNotIn("/worker P1", text)
+        for old in ("T2", "P2", "previous attempt", "last provider error"):
+            self.assertNotIn(old, text)
+        state["lead"]["status"] = state["tasks"][0]["status"] = state["peer_requests"][0]["status"] = "ready"
+        self.assertTrue(status_attention(state))  # A provider can fail before it starts a turn.
+        state["error"] = None
+        self.assertEqual(status_attention(state), [])
+
+    def test_attention_follows_the_current_decision_and_incomplete_handoff(self):
+        question = dict(id="Q3", kind="rework", text="Continue the task?", options=["Stop", "Continue once"],
+                        recommendation="Stop", answer=None)
+        state = dict(phase="workers", lead={"status": "ready"},
+                     tasks=[dict(id="T1", worker="build", status="running"),
+                            dict(id="T2", worker="test", status="ready", inputs=["T1"]),
+                            dict(id="T3", worker="audit", status="done", result={"outcome": "needs_input"})],
+                     questions=[dict(question, id="Q1", answer="Stop"),
+                                dict(question, id="Q2", text="Old decision", superseded=True)])
+        self.assertEqual(status_attention(state), [])
+        state["phase"] = "waiting"
+        state["questions"].append(question)
+        text = "\n".join(status_attention(state))
+        for current in ("Q3", question["text"], *question["options"]):
+            self.assertIn(current, text)
+        for old in ("Q1", "Q2", "Old decision"):
+            self.assertNotIn(old, text)
+        question["answer"] = "Stop"
+        state.update(phase="done", acceptance_status="incomplete")
+        text = "\n".join(status_attention(state))
+        self.assertIn("handoff", text.lower())
+        self.assertNotIn("Q3", text)
+
     def test_plain_terminal_returns_to_running_decision_and_finished_prompts(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

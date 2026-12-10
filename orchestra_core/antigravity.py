@@ -3,8 +3,8 @@ import json
 import os
 import shutil
 
-from .backend import CLIBackend
-from .store import WorkflowError
+from .backend import CLIBackend, command_activity
+from .store import WorkflowError, validate_agy_options
 
 
 def agy_bin():
@@ -13,15 +13,6 @@ def agy_bin():
     if executable is None:
         raise WorkflowError(f"Antigravity CLI executable was not found: {name}. Install agy or set ORCHESTRA_AGY_BIN.")
     return executable
-
-
-def validate_agy_options(sandbox, team_size):
-    if sandbox:
-        raise WorkflowError("Antigravity cannot enforce the requested Codex sandbox level. "
-                            "Omit --sandbox to use Antigravity's native terminal sandbox, or use --backend codex.")
-    if team_size == 0:
-        raise WorkflowError("Antigravity has no session option to disable all native subagents. "
-                            "Use --backend codex --solo for strict solo execution, or omit --solo for Antigravity.")
 
 
 def _fields(value):
@@ -53,6 +44,9 @@ def report_step(step, notify):
     subject = parameters.get("CommandLine") or parameters.get("TargetFile") or parameters.get("Path") or ""
     description = f"{name}  {str(subject)[:1200]}".rstrip()
     output = tool.get("output") or _fields(tool.get("error")).get("message")
+    if state != "ACTIVE" and name == "run_command" and isinstance(output, str):
+        command_activity(notify, f"{state.title()}  {description}", output)
+        return
     if state != "ACTIVE" and output:
         description += "\n" + str(output)[-4000:]
     notify("activity", f"{state.title()}  {description}")

@@ -61,6 +61,30 @@ class PolicyScope(unittest.TestCase):
                 Runner(self.store, backend=self.agent).drive(run, answer=(qid, "Teal"), **options)
             self.assertEqual(self.store.read(run), original)
 
+    def test_named_workers_receive_their_provider_and_project_preferences(self):
+        for backend, options in (("codex", {"remember": "Use local tools"}),
+                                 ("agy", {"remember": "Check the catalog"}),
+                                 ("agy", {"remember_project": "Keep receipts"})):
+            run = self.begin(backend)
+            Runner(self.store, backend=self.agent).drive(run, answer=("Q1", "Accepted"), **options)
+        roster = {"writer": "codex", "reviewer": "agy"}
+        run = self.store.create("Review the catalog", self.work, "codex", worker_backends=roster)
+        observed = {}
+
+        class Readers:
+            def turn(self, role, thread, ctx, notify):
+                observed[ctx.get("worker", "lead")] = set(ctx["preferences"])
+                if role == "worker":
+                    return result("Catalog checked")
+                if ctx["tasks"]:
+                    return action("finish", "Review complete")
+                return action("delegate", "Check the catalog", [job("writer", "Draft"), job("reviewer", "Review", "@writer")])
+
+        Runner(self.store, backend=Readers()).drive(run)
+        self.assertEqual(observed, {"lead": {"Use local tools", "Keep receipts"},
+                                    "writer": {"Use local tools", "Keep receipts"},
+                                    "reviewer": {"Check the catalog", "Keep receipts"}})
+
     def test_external_preference_change_reaches_next_worker_without_reading_unchanged_history(self):
         decision = self.begin("agy")
         unchanged = self.store.create("Older job", self.work, "codex")

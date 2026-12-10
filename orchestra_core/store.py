@@ -10,12 +10,24 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+WORKER_NAME = re.compile(r"[\w-]{1,48}")
+
+
 class WorkflowError(Exception):
     pass
 
 
 class StaleDraft(WorkflowError):
     """A draft was started for an assignment that has since finished."""
+
+
+def validate_agy_options(sandbox, team_size):
+    if sandbox:
+        raise WorkflowError("Antigravity cannot enforce the requested Codex sandbox level. "
+                            "Omit --sandbox to use Antigravity's native terminal sandbox, or select Codex for every session.")
+    if team_size == 0:
+        raise WorkflowError("Antigravity has no session option to disable all native subagents. "
+                            "Use --backend codex --solo for strict solo execution, or omit --solo for Antigravity.")
 
 
 def now():
@@ -56,7 +68,9 @@ class Store:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         # Version 1 opens every run in the root as Codex or demo.
         self.agy_runs = self.root / "antigravity"
-        self._run_roots = tuple(dict.fromkeys(path for base in roots for path in (base, base / "antigravity")))
+        # Older drivers assume one provider per run. Keep explicitly routed teams out of their search paths.
+        self._run_roots = tuple(dict.fromkeys(path for base in roots
+                                              for path in (base, base / "antigravity", base / "named-teams")))
         self._preference_cache = {}
 
     def directory(self, run_id):
@@ -69,7 +83,7 @@ class Store:
             raise WorkflowError(f"Run {run_id} occurs in both storage directories")
         return matches[0]
 
-    def create(self, goal, workspace, backend, sandbox=None, team_size=None):
+    def create(self, goal, workspace, backend, sandbox=None, team_size=None, *, worker_backends=None, keep_command_logs=False):
         workspace = Path(workspace).expanduser().resolve()
         if not workspace.is_dir():
             raise WorkflowError(f"Workspace does not exist: {workspace}")
@@ -77,10 +91,21 @@ class Store:
             raise WorkflowError("Enter a task for the lead session")
         if team_size is not None and (type(team_size) is not int or team_size < 0):
             raise WorkflowError("Choose solo mode or a positive number of workers")
+        if worker_backends:
+            if backend not in ("codex", "agy") or any(p not in ("codex", "agy") for p in worker_backends.values()):
+                raise WorkflowError("Choose codex or agy for a named team")
+            if not all(WORKER_NAME.fullmatch(name) for name in worker_backends):
+                raise WorkflowError("Invalid worker name. Use up to 48 letters, digits, underscores or hyphens.")
+            if team_size is not None and team_size != len(worker_backends):
+                raise WorkflowError("The team size must match the number of named workers")
+            team_size = len(worker_backends)
+        if backend == "agy" or (worker_backends and "agy" in worker_backends.values()):
+            validate_agy_options(sandbox, team_size)
         run_id = uuid.uuid4().hex[:12]
         parent = self.agy_runs if backend == "agy" else self.root
-        if parent == self.agy_runs:
-            parent.mkdir(mode=0o700, exist_ok=True)
+        if worker_backends:
+            parent = self.root / "named-teams"
+        parent.mkdir(mode=0o700, exist_ok=True)
         if any((root / run_id).exists() for root in self._run_roots):
             raise WorkflowError("The generated run ID already exists. Start the task again.")
         directory = parent / run_id
@@ -93,6 +118,10 @@ class Store:
                      questions=[], events=[], result=None, error=None)
         if team_size is not None:
             state["team_size"] = team_size
+        if worker_backends:
+            state["worker_backends"] = dict(worker_backends)
+        if keep_command_logs:
+            state["keep_command_logs"] = True
         self.save(state)
         return run_id
 
@@ -101,7 +130,7 @@ class Store:
         write_json(self.directory(state["id"]) / "state.json", state)
 
     def trace_path(self, run_id, actor):
-        if not re.fullmatch(r"[\w-]{1,48}", actor):
+        if not WORKER_NAME.fullmatch(actor):
             raise WorkflowError("Invalid worker name")
         return self.directory(run_id) / ("activity-" + actor + ".jsonl")
 
@@ -145,8 +174,9 @@ class Store:
             # Each active turn's supervisor inherits this fd, so a driver crash cannot release its lock early.
             yield stream
 
-    def preferences(self, state):
+    def preferences(self, state, provider=None):
         # Discover legacy snapshots and other drivers' changes on every turn. Only parse changed files.
+        provider = provider or state["backend"]
         directories = {}
         for root in self._run_roots:
             for folder in root.glob("*"):
@@ -177,6 +207,6 @@ class Store:
         rules = []
         for _, _, backend, saved_rules in sorted(matches):
             for rule, scope in saved_rules:
-                if (scope == "project" or backend == state["backend"]) and rule not in rules:
+                if (scope == "project" or backend == provider) and rule not in rules:
                     rules.append(rule)
         return rules

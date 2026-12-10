@@ -160,13 +160,39 @@ class Recovery(unittest.TestCase):
         saved = self.drive()
         # Model the exact on-disk snapshot left between running a command and committing its reply.
         task = saved["tasks"][-1]
-        task.update(status="running", result=None)
+        task.update(status="running", result=None, revision=2)
         saved.update(phase="workers", questions=[])
         before = [t.copy() for t in saved["tasks"][:-1]]
         self.store.save(saved)
         with self.assertRaisesRegex(WorkflowError, "retry"):
             self.drive()
-        resumed = self.drive(retry=True)
+
+        def stop_after_retry(event):
+            if event["kind"] == "retry":
+                raise OSError("Interrupted after saving the retry")
+
+        with self.assertRaisesRegex(WorkflowError, "after saving the retry"):
+            Runner(self.store, report=stop_after_retry).drive(self.run, retry=True)
+        self.assertEqual(self.store.read(self.run)["tasks"][-1]["status"], "ready")
+
+        turns = []
+
+        class Checkpoint(Demo):
+            def turn(self, role, thread, ctx, notify):
+                turns.append(ctx)
+                if role == "worker" and not ctx["checkpoint"]:
+                    return dict(result("Read the saved quotes", outcome="checkpoint"), peer="")
+                return super().turn(role, thread, ctx, notify)
+
+        resumed = Runner(self.store, backend=Checkpoint()).drive(self.run)
+        recovered, continued, lead = turns
+        note = recovered["recovery"]
+        self.assertEqual((note["turn_id"], note["task_revision"]), (task["id"], 2))
+        self.assertTrue(note["guidance"].strip())
+        self.assertEqual([item["id"] for item in recovered["inputs"]], task["inputs"])
+        self.assertEqual(continued["checkpoint"]["summary"], "Read the saved quotes")
+        self.assertNotIn("recovery", continued)
+        self.assertNotIn("recovery", lead)
         self.assertEqual(resumed["tasks"][:-1], before)
         self.assertEqual(resumed["phase"], "waiting")
         self.assertEqual(resumed["workers"], saved["workers"])

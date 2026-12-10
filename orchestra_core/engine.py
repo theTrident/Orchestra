@@ -6,8 +6,9 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from .antigravity import Antigravity
-from .backend import Codex
-from .coordination import check_plan_dependencies, commit_jobs, delivery_input, find_task
+from .backend import COMMAND_PREVIEW, Codex
+from .command_logs import recover_logs, save_output
+from .coordination import check_plan_dependencies, commit_jobs, delivery_input, find_task, plan_notices
 from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
 from .history import lead_history, recall
@@ -18,6 +19,17 @@ from .store import StaleDraft, WorkflowError, now
 
 
 MAX_AUTOMATIC_WORKER_TURNS = 3
+WORKER_RETRY_GUIDANCE = (
+    "Your previous turn has no confirmed reply. Use the saved inputs and checkpoint for this task. "
+    "Before repeating a change, inspect the affected files and outputs. In a Git workspace, check "
+    "the worktree, staged changes, and committed contents. For an external action, check its outcome "
+    "within the original permissions. If the intended change is already present, verify it and report "
+    "the result. If you cannot safely determine whether to repeat an action, return needs_input."
+)
+
+
+class _DriverFailure(WorkflowError):
+    """The driver must reopen the last saved snapshot before continuing."""
 
 
 def _dispatch_wait(worker, claims, busy, limit, workspace):
@@ -41,8 +53,7 @@ class Runner:
     def __init__(self, store, report=None, backend=None):
         self.store = store
         self.report = report or (lambda event: None)
-        self.backend = backend
-        self.default_backend = backend is None
+        self.injected_backend = backend
         self.guard = threading.RLock()
         self.wakeup = threading.Event()
 
@@ -50,14 +61,26 @@ class Runner:
         # State transitions and their receipts share a snapshot and the driver lock.
         item = dict(at=now(), kind=kind, text=text, **details)
         self.state["events"].append(item)
-        self.store.save(self.state)
-        self.report(item)
+        self._save(item)
+
+    def _save(self, event=None):
+        # After a failed write or report, a later worker must not save this driver's in-memory state.
+        if self.driver_failure is not None:
+            raise self.driver_failure
+        try:
+            self.store.save(self.state)
+            if event is not None:
+                self.report(event)
+        except Exception as exc:
+            self.driver_failure = _DriverFailure(f"Driver stopped for run {self.state['id']}: {exc}")
+            self.wakeup.set()
+            raise self.driver_failure from exc
 
     def _goal_text(self, text):
         text = text.strip()
         if not text:
             raise WorkflowError("Enter a nonempty task")
-        if self.default_backend and self.state["backend"] == "demo":
+        if self.injected_backend is None and self.state["backend"] == "demo":
             text = seating_goal(text) or text
             if seating_guests(text) is None:
                 raise WorkflowError("The offline demo accepts a guest count from 1 to 999999 for the next exhibition.")
@@ -126,7 +149,10 @@ class Runner:
     def drive(self, run_id, *, answer=None, remember=None, followup=None, expected_goal_count=None, retry=False,
               command=None, interaction=None, remember_project=None):
         with self.store.lock(run_id) as driver_lock:
+            self.driver_failure = None
             self.state = state = self.store.read(run_id)
+            if state.get("keep_command_logs"):
+                recover_logs(self.store.directory(run_id))
             if answer is not None:
                 self._answer(*answer, remember=remember, remember_project=remember_project)
                 if state["phase"] == "done":
@@ -148,22 +174,18 @@ class Runner:
                     raise WorkflowError("A turn was interrupted or failed. Inspect its status, then use orchestra resume --retry in its workspace.")
                 for item in dirty:
                     item["status"] = "ready"
+                    if item is not state["lead"]:
+                        item["recovery_pending"] = True
                 state["error"] = None
                 state.pop("dispatch_waits", None)
                 self.event("retry", "Retrying unconfirmed turns and reusing completed deliveries")
-            if self.default_backend:
-                try:
-                    if state["backend"] == "demo":
-                        self.backend = Demo()
-                    else:
-                        provider = {"codex": Codex, "agy": Antigravity}.get(state["backend"])
-                        if provider is None:
-                            raise WorkflowError(f"Unknown backend for this saved team: {state['backend']}")
-                        self.backend = provider(driver_fd=driver_lock.fileno())
-                except WorkflowError as exc:
-                    state["error"] = str(exc)
-                    self.event("error", str(exc))
-                    raise
+            providers = dict.fromkeys([state["backend"], *state.get("worker_backends", {}).values()])
+            try:
+                self.backends = {name: self._open_backend(name, driver_lock.fileno()) for name in providers}
+            except WorkflowError as exc:
+                state["error"] = str(exc)
+                self.event("error", str(exc))
+                raise
             try:
                 while True:
                     with interaction(self) if interaction else nullcontext():
@@ -183,7 +205,7 @@ class Runner:
                     if state["phase"] == "waiting" or (state["phase"] == "done" and not state.get("queued_tasks")):
                         return state
             except KeyboardInterrupt:
-                self.backend.cancel()
+                self._cancel()
                 state.pop("dispatch_waits", None)
                 self.event("interrupted", "Driver interrupted. Run state saved.")
                 raise
@@ -247,26 +269,54 @@ class Runner:
         state["phase"] = hold["resume_phase"] if hold else "lead"
         self.event("decision", text, question=question_id, **details)
 
-    def _context(self):
+    def _open_backend(self, name, driver_fd):
+        if self.injected_backend is not None:
+            return self.injected_backend
+        if name == "demo":
+            return Demo()
+        adapter = {"codex": Codex, "agy": Antigravity}.get(name)
+        if adapter is None:
+            raise WorkflowError(f"Unknown backend for this saved team: {name}")
+        return adapter(driver_fd=driver_fd)
+
+    def _cancel(self):
+        adapters = self.backends.values() if self.injected_backend is None else (self.injected_backend,)
+        for adapter in adapters:
+            adapter.cancel()
+
+    def _provider(self, worker=None):
+        return self.state.get("worker_backends", {}).get(worker, self.state["backend"])
+
+    def _context(self, provider):
         state = self.state
         return dict(goals=list(state["goals"]), workspace=state["workspace"], sandbox=state["sandbox"],
                     decisions=[dict(id=q["id"], question=q["text"], options=q.get("options", []), answer=q["answer"]) for q in state["questions"]
-                               if q.get("answer") and q.get("kind") != "rework"], preferences=self.store.preferences(state))
+                               if q.get("answer") and q.get("kind") != "rework"], preferences=self.store.preferences(state, provider))
 
-    def _notify(self, owner, actor, task_id, kind, value):
+    def _notify(self, owner, actor, provider, task_id, kind, value):
         with self.guard:
             if kind == "thread":
                 if owner.get("thread") and owner["thread"] != value:
                     raise WorkflowError(f"The thread ID changed for {actor}")
                 if not owner.get("thread"):
-                    members = [self.state["lead"], *self.state["workers"].values()]
-                    if any(member is not owner and member.get("thread") == value for member in members):
+                    members = [(None, self.state["lead"]), *self.state["workers"].items()]
+                    if any(member is not owner and self._provider(name) == provider and member.get("thread") == value
+                           for name, member in members):
                         raise WorkflowError(f"The provider returned another team member's session for {actor}")
                     owner["thread"] = value
                     self.event("thread", f"Started a session for {actor}", actor=actor, thread=value)
-            elif kind == "activity":
-                if task_id is not None:
-                    self.store.trace(self.state["id"], actor, dict(at=now(), task=task_id, text=value))
+            elif kind in ("activity", "long_command") and task_id is not None:
+                if kind == "long_command":
+                    heading, output = value
+                    note = "[Earlier output omitted]"
+                    if self.state.get("keep_command_logs"):
+                        try:
+                            log_id = save_output(self.store.directory(self.state["id"]), task_id, heading, output)
+                            note = f"[Saved output: /logs {task_id} {log_id}]"
+                        except OSError:
+                            note = "[Could not save command output. Showing the end.]"
+                    value = f"{heading}\n{note}\n{output[-COMMAND_PREVIEW:]}".rstrip()
+                self.store.trace(self.state["id"], actor, dict(at=now(), task=task_id, text=value))
             elif kind == "permission":
                 self.event(kind, f"{actor}: {value}", actor=actor, task=task_id)
             elif kind == "subagent":
@@ -283,9 +333,12 @@ class Runner:
             lead["status"] = "running"
             reviewing = live or any(not m["reviewed"] for m in messages)
             self.event("review" if reviewing else "lead", "The lead is reviewing your update" if reviewing else "The lead is working on your task")
-            context = self._context()
+            provider = self._provider()
+            context = self._context(provider)
             context.update(workers=list(state["workers"]), team_size=state.get("team_size"),
                            operator_updates=[m["text"] for m in messages if not live or not m["reviewed"]])
+            if state.get("worker_backends"):
+                context["worker_backends"] = state["worker_backends"]
             context["evidence_review"] = review_issues(state)
             if live:
                 context["live_review"] = [dict(id=t["id"], worker=t["worker"], status=t["status"], inputs=list(t["inputs"]),
@@ -297,7 +350,8 @@ class Runner:
         gave_feedback = False
         try:
             while True:
-                reply = self.backend.turn("lead", lead["thread"], context, lambda k, v: self._notify(lead, "lead", None, k, v))
+                reply = self.backends[provider].turn("lead", lead["thread"], context,
+                                                     lambda k, v: self._notify(lead, "lead", provider, None, k, v))
                 with self.guard:
                     if len(self._messages()) != len(messages) or (not live and state["phase"] != "lead"):
                         lead["status"] = "ready"
@@ -365,6 +419,8 @@ class Runner:
                         details["acceptance_status"] = "incomplete"
                     self.event("adjusted" if live else event_kind, message, **details)
                     return
+        except _DriverFailure:
+            raise
         except Exception as exc:
             with self.guard:
                 lead["status"] = "error"
@@ -397,6 +453,8 @@ class Runner:
                         except Exception as exc:
                             errors.append(str(exc))
                 with self.guard:
+                    if self.driver_failure is not None:
+                        raise self.driver_failure
                     # Reconstruct the allowance on resume and consume only newly saved events on wakeup.
                     for event in state["events"][cursor:]:
                         kind = event["kind"]
@@ -449,7 +507,7 @@ class Runner:
                             state["dispatch_waits"] = waits
                         else:
                             del state["dispatch_waits"]
-                        self.store.save(state)
+                        self._save()
                     if not futures:
                         if errors:
                             raise WorkflowError(" / ".join(errors))
@@ -464,8 +522,8 @@ class Runner:
                         self.event("collected", "The lead received all deliveries from this batch")
                         return
                 self.wakeup.wait()
-        except KeyboardInterrupt:
-            self.backend.cancel()
+        except (KeyboardInterrupt, _DriverFailure):
+            self._cancel()
             raise
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
@@ -492,7 +550,16 @@ class Runner:
                 else:
                     self.event("work", f"{task['id']} -> {name}{sources}: {task['instruction']}",
                                actor=name, task=task["id"], inputs=task["inputs"])
-                ctx = self._context()
+                provider = self._provider(name)
+                ctx = self._context(provider)
+                if item.get("recovery_pending"):
+                    ctx["recovery"] = dict(turn_id=item["id"], task_revision=revision, guidance=WORKER_RETRY_GUIDANCE)
+                assignment = len(state["goals"])
+                inbox = [n for n in state.get("worker_notices", []) if n["assignment"] == assignment
+                         and n["recipient"] == name and not n["received"]]
+                if inbox:
+                    ctx["notices"] = [{key: n[key] for key in ("id", "sender", "source_task", "source_revision", "text")}
+                                      for n in inbox]
                 assigned = [] if peer else task.get("acceptance", [])
                 owners = task.get("output_verifiers", {})
                 criteria = [c for c in assigned if c["criterion"] not in owners]
@@ -521,8 +588,12 @@ class Runner:
                              current_task=current_source(m["target_task"], newer))
                         for m in state.get("peer_requests", []) if m["requester"] == previous and m["status"] == "done"])
             before = snapshot(criteria, state) if criteria else None
-            reply = self.backend.turn("worker", actor["thread"], ctx, lambda k, v: self._notify(actor, name, task["id"], k, v))
+            reply = self.backends[provider].turn("worker", actor["thread"], ctx,
+                                                 lambda k, v: self._notify(actor, name, provider, task["id"], k, v))
             validate_worker(reply)
+            # Notices go only to their recipients, including when others consume this delivery.
+            reply = dict(reply)
+            outgoing = reply.pop("notices", [])
             records = []
             output_snapshot = None
             if assigned and reply["outcome"] in ("done", "needs_input"):
@@ -533,22 +604,33 @@ class Runner:
                     output_snapshot = dict(files={path: after[0][path] for c in delegated for path in c["files"]},
                                            decisions={qid: after[1][qid] for c in delegated for qid in c["decisions"]})
             with self.guard:
-                if peer:
-                    if revision != task.get("revision", 0):
+                if revision != task.get("revision", 0):
+                    if peer:
                         item["status"] = "ready"
                         self.event("recheck", f"{name} will answer {item['id']} using the revised task",
                                    actor=name, task=task["id"], **exchange)
-                        return
+                    else:
+                        task.update(status="ready", checkpoint=reply)
+                        self.event("recheck", f"{name} will verify its work with the updated constraints", actor=name, task=task["id"])
+                    return
+                notices = plan_notices(state, assignment, task, outgoing)
+
+                def accept_turn(kind, text, **details):
+                    # Acknowledge recovery and notices in the same snapshot as the accepted reply.
+                    item.pop("recovery_pending", None)
+                    if notices:
+                        state.setdefault("worker_notices", []).extend(notices)
+                    for notice in inbox:
+                        notice.update(received=True, received_task=task["id"])
+                    self.event(kind, text, **details)
+
+                if peer:
                     if reply["outcome"] not in ("done", "needs_input"):
                         raise WorkflowError("A peer reply must return available findings or explain what is missing.")
                     item.update(status="done", result=reply, source_revision=revision, error=None)
                     by_id[item["requester"]]["status"] = "ready"
-                    self.event("peer_reply", f"{name} -> {item['source']}  {reply['summary']}", actor=name, task=task["id"],
-                               **exchange)
-                    return
-                if revision != task.get("revision", 0):
-                    task.update(status="ready", checkpoint=reply)
-                    self.event("recheck", f"{name} will verify its work with the updated constraints", actor=name, task=task["id"])
+                    accept_turn("peer_reply", f"{name} -> {item['source']}  {reply['summary']}", actor=name, task=task["id"],
+                                **exchange)
                     return
                 if reply["outcome"] == "use_delivery":
                     target = reply["peer"].strip()
@@ -560,8 +642,8 @@ class Runner:
                         reply = dict(outcome="needs_input", peer="", summary=reason, evidence=reply["evidence"])
                     else:
                         task.update(status="ready", inputs=[*task["inputs"], source], checkpoint=reply)
-                        self.event("use_delivery", f"{task['id']} requested the delivery of {source} from {target}",
-                                   actor=name, task=task["id"], source_task=source, recipient=target)
+                        accept_turn("use_delivery", f"{task['id']} requested the delivery of {source} from {target}",
+                                    actor=name, task=task["id"], source_task=source, recipient=target)
                         return
                 if reply["outcome"] == "ask_peer":
                     target = reply["peer"].strip()
@@ -579,20 +661,23 @@ class Runner:
                                    target_task=target_task["id"], question=reply["summary"], evidence=reply["evidence"], status="ready")
                         requests.append(msg)
                         task.update(status="waiting_peer", checkpoint=reply)
-                        self.event("peer_ask", f"{name} -> {target}  {reply['summary']}", actor=name, task=task["id"], request=msg["id"], recipient=target)
+                        accept_turn("peer_ask", f"{name} -> {target}  {reply['summary']}", actor=name, task=task["id"],
+                                    request=msg["id"], recipient=target)
                         return
                 if reply["outcome"] == "checkpoint":
                     if task.get("checkpoint") == reply:
                         raise WorkflowError("A worker repeated its checkpoint without new evidence.")
                     task.update(status="ready", checkpoint=reply)
-                    self.event("checkpoint", reply["summary"], actor=name, task=task["id"], evidence=reply["evidence"])
+                    accept_turn("checkpoint", reply["summary"], actor=name, task=task["id"], evidence=reply["evidence"])
                 else:
                     if criteria:
                         task["verification"] = records
                     if output_snapshot is not None:
                         task["output_snapshot"] = output_snapshot
                     task.update(status="done", result=reply, error=None)
-                    self.event("delivered", f"{task['id']} <- {name}: {reply['summary']}", actor=name, task=task["id"])
+                    accept_turn("delivered", f"{task['id']} <- {name}: {reply['summary']}", actor=name, task=task["id"])
+        except _DriverFailure:
+            raise
         except Exception as exc:
             with self.guard:
                 item.update(status="error", error=str(exc))

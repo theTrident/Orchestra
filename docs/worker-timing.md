@@ -1,8 +1,8 @@
 # Worker collaboration and cold-start timing
 
-The November 28, 2026 Faiss walkthrough measures how long an operator waits for the final answer. The regression workload measures how long one designated worker takes to deliver the same checked result under different execution plans. All timings use elapsed wall-clock time.
+All measurements use elapsed wall-clock time. The November 28, 2026 Faiss walkthrough measured the interval from launch to the final answer. The regression benchmark measured the interval from dispatch until the scheduler accepted one designated worker's delivery. Each execution plan required the same checked result.
 
-The standalone session finished the Faiss walkthrough first in both paired trials. On short jobs, a signed-in worker waiting for a peer delivered later in all ten matched comparisons. With scripted decisions and balanced regression shards, two workers could finish earlier than one serial worker. A single worker running parallel local commands achieved a similar improvement on those shards.
+The standalone Codex session finished the Faiss walkthrough first in both paired trials. In all ten matched comparisons with signed-in Codex workers, requesting a peer reply took longer than the solo or independent plan. With scripted workers and balanced regression shards, two workers could deliver earlier than one worker running both shards serially. A single worker running parallel local commands achieved a similar improvement on those shards.
 
 ## Reducing coordination time
 
@@ -21,7 +21,7 @@ On December 3, 2026, a scripted order audit measured the full runner call from f
 | Send the verifier after the count and archive finish | 3 | 618.8 ms (610.6–620.4) | 265.8 ms |
 | Schedule the verifier in the first dispatch with `@count` | 2 | 438.1 ms (434.6–441.9) | 11.7 ms |
 
-The single dispatch removed a lead turn and let verification overlap archiving. It reduced median elapsed time by 29.2% under these simulated delays. Each trial asserted that the verifier received the count worker's calculation and that all three results reached the final answer. Provider latency and the amount of independent work determine the savings on a real assignment.
+With simulated delays, scheduling the verifier in the first dispatch reduced median elapsed time by 29.2%. It saved one lead turn and let verification overlap archiving. Each trial checked that the verifier received the calculation and that the final answer included all three results. On a real assignment, the time saved depends on provider latency and how much work can overlap.
 
 ### Asking a peer versus using its recorded result
 
@@ -127,7 +127,7 @@ The balanced split gives the workers enough independent work to overlap. The loc
 
 ### Signed-in Codex workers on WSL
 
-The two tables give median delivery times in seconds, with the accepted sample count in parentheses. Peer wait includes the remaining source work and its response turn. The designated worker resumes after that interval. Each case has two paired repetitions.
+The next two tables give median delivery times in seconds. Parentheses show how many deliveries passed the acceptance checks. Peer wait includes the source worker's remaining work and its reply. The designated worker then resumes. Each case has two paired repetitions.
 
 | Case | Solo | Peer | Peer wait |
 | --- | --- | --- | --- |
@@ -164,10 +164,15 @@ The direction also varies across published systems. In SquidAgent's study, redun
 
 ## Reproduce the worker comparisons
 
-From the project root run the offline benchmark or the signed-in comparison.
+From the project root, run the offline benchmark with scripted workers.
 
 ```bash
 python3 tests/worker_benchmark.py --repeats 4
+```
+
+If Codex CLI is signed in, run the worker comparisons with `--live`.
+
+```bash
 python3 tests/worker_benchmark.py --live --cases short balanced long-tail --modes solo peer --repeats 2
 python3 tests/worker_benchmark.py --live --cases balanced busy-source --modes independent peer --repeats 2
 python3 tests/worker_benchmark.py --live --cases balanced busy-source --modes peer delivery --repeats 2

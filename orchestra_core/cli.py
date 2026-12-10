@@ -5,15 +5,15 @@ import sys
 from pathlib import Path
 from textwrap import shorten
 
-from .antigravity import validate_agy_options
 from .demo import GOAL, seating_goal
 from .engine import Runner
 from .store import Store, WorkflowError
 from .terminal import Terminal
 from .version import checkout_version
-from .watch import evidence_view, inspect_worker, inspection, task_status
+from .watch import evidence_view, inspect_worker, inspection, question_lines, status_attention, task_logs, task_status
 
 PHASE = {"lead": "Lead working", "workers": "Workers running", "waiting": "Awaiting your decision", "done": "Completed"}
+
 
 def backend_name(value):
     if value in ("agy", "antigravity", "gemini"):
@@ -21,6 +21,14 @@ def backend_name(value):
     if value == "codex":
         return value
     raise argparse.ArgumentTypeError("Choose codex or agy (Google Antigravity CLI)")
+
+
+def worker_binding(value):
+    name, separator, provider = value.partition("=")
+    if not (name and separator and provider):
+        raise argparse.ArgumentTypeError("Use --worker NAME=BACKEND, for example --worker reviewer=agy")
+    return name, backend_name(provider)
+
 
 def worker_count(value):
     try:
@@ -36,6 +44,8 @@ def team_options(command, dest):
     group = command.add_mutually_exclusive_group()
     group.add_argument("--workers", type=worker_count, dest=dest, metavar="N", help="Use this many named workers")
     group.add_argument("--solo", dest=dest, action="store_const", const=0, help="Use only the lead session")
+    group.add_argument("--worker", dest=dest + "_bindings", action="append", type=worker_binding,
+                       metavar="NAME=BACKEND", help="Set one named worker's provider. Repeat for each worker on the team.")
 
 
 def parser():
@@ -46,10 +56,11 @@ def parser():
     start = sub.add_parser("start", help="Start a workflow with real provider sessions")
     for command, dest in ((p, "prompt_backend"), (start, "backend")):
         command.add_argument("--backend", type=backend_name, dest=dest, metavar="{codex,agy}",
-                             help="Provider for a new team (default: codex)")
+                             help="Provider for the lead and for workers without an explicit roster (default: codex)")
     start.add_argument("goal", help="Task for the lead session")
     team_options(start, "workers")
     start.add_argument("--workspace", default=".", help="Working directory shared by the sessions")
+    start.add_argument("--keep-command-logs", action="store_true", help="Save long worker command output for inspection with orchestra logs")
     start.add_argument("--sandbox", choices=["read-only", "workspace-write"], help="Codex sandbox level (agy uses its own terminal sandbox)")
     demo = sub.add_parser("demo", help="Try the offline demo or a live engineering exercise")
     demo.add_argument("case", nargs="?", choices=("dma", "telemetry"), help="Engineering exercise using a signed-in Codex")
@@ -86,6 +97,10 @@ def parser():
     worker.add_argument("name")
     worker.add_argument("--run", help="Run ID (defaults to this workspace)")
     worker.add_argument("--watch", action="store_true", help="Follow reported activity and deliveries")
+    logs = sub.add_parser("logs", help="List or read saved long command output for a task")
+    logs.add_argument("task", metavar="TASK", help="Task ID such as T1")
+    logs.add_argument("log_id", nargs="?", metavar="LOG_ID", help="Log ID printed in the task's list")
+    logs.add_argument("--run", help="Run ID (defaults to this workspace)")
     sub.add_parser("list", help="List saved runs")
     return p
 
@@ -102,10 +117,16 @@ def resume_command(state):
     return f"orchestra resume {state['id']}"
 
 
-def show(state, interactive=False):
+def show(state, interactive=False, *, status=False):
     if not interactive:
         print(f"Run {state['id']} | {state['backend']} | {progress(state)}", flush=True)
+        if status:
+            attention = status_attention(state)
+            if attention:
+                print("Needs attention", *attention, sep="\n")
         print(f"Workspace   {state['workspace']}")
+        if state.get("worker_backends"):
+            print("Workers     " + ", ".join(f"{name}={provider}" for name, provider in state["worker_backends"].items()))
     print(f"Task {len(state['goals'])}      {shorten(state['goals'][-1], width=140)}")
     if not interactive:
         print(f"Lead session     {state['lead']['thread'] or 'pending'}")
@@ -118,12 +139,8 @@ def show(state, interactive=False):
     if state["error"]:
         print(f"Last error   {state['error']}")
     if state["phase"] == "waiting":
-        q = state["questions"][-1]
-        print(f"\n{q['id']}  {q['text']}")
-        for index, option in enumerate(q["options"], 1):
-            print(f"  {index}. {option}")
-        if q["recommendation"]:
-            print("Recommendation   " + q["recommendation"])
+        if not status:
+            print("", *question_lines(state["questions"][-1]), sep="\n")
         if not interactive:
             print(f"To answer, run {resume_command(state)}.")
     if state["phase"] == "done":
@@ -189,8 +206,8 @@ def select_run(store, args, interactive, terminal=None, provider=None):
             print(f"Matching runs in this workspace\n{rows}\nUse orchestra resume to choose a run.")
         return None
     if args.cmd != "resume" or not interactive:
-        if args.cmd in ("worker", "evidence"):
-            selector = "NAME" if args.cmd == "worker" else "REF"
+        if args.cmd in ("worker", "evidence", "logs"):
+            selector = {"worker": "NAME", "evidence": "REF", "logs": "TASK"}[args.cmd]
             raise WorkflowError(f"Choose a run with orchestra {args.cmd} {selector} --run RUN_ID.\n{rows}")
         raise WorkflowError(f"Multiple runs match. Use orchestra {args.cmd} RUN_ID.\n{rows}")
     if terminal:
@@ -319,6 +336,11 @@ def main(argv=None):
     terminal = Terminal.current()
     prompted = args.cmd is None
     try:
+        worker_backends = {}
+        for name, backend in (args.prompt_workers_bindings or []) + (getattr(args, "workers_bindings", None) or []):
+            if name in worker_backends:
+                raise WorkflowError(f"Worker {name} is listed more than once. Specify one provider per worker.")
+            worker_backends[name] = backend
         start_backend = getattr(args, "backend", None)
         if start_backend and provider and start_backend != provider:
             raise WorkflowError("Choose a single backend for this run.")
@@ -364,6 +386,8 @@ def main(argv=None):
             args = p.parse_args(command)
         if provider and args.cmd not in ("start", "resume"):
             raise WorkflowError("Use --backend to start a team or select one to resume.")
+        if worker_backends and args.cmd != "start":
+            raise WorkflowError("Use --worker when starting a team. Existing teams keep their saved roster.")
         interactive = getattr(args, "interactive", None)
         if interactive is None:
             interactive = sys.stdin.isatty()
@@ -384,12 +408,15 @@ def main(argv=None):
                 for state in runs:
                     print(f"{state['id']}  {progress(state)}  {state['backend']}  {state['goals'][-1]}")
             return 0
-        if args.cmd in {"resume", "status", "worker", "report", "evidence"}:
+        if args.cmd in {"resume", "status", "worker", "report", "evidence", "logs"}:
             run_id = select_run(store, args, interactive, terminal, provider)
             if run_id is None:
                 return 0
         if args.cmd == "evidence":
             print(evidence_view(store.read(run_id), args.references, args.check))
+            return 0
+        if args.cmd == "logs":
+            print(task_logs(store, run_id, args.task, args.log_id))
             return 0
         if args.cmd == "report":
             from .handoff import handoff_report
@@ -405,7 +432,7 @@ def main(argv=None):
             elif terminal:
                 terminal.status(state, progress(state), resume_command(state))
             else:
-                show(state)
+                show(state, status=True)
             return 0
         if args.cmd in ("start", "demo"):
             demo = args.cmd == "demo"
@@ -414,11 +441,12 @@ def main(argv=None):
                 raise WorkflowError("Choose a single team size or solo mode for this run.")
             if size is None:
                 size = requested
-            if not demo and provider == "agy":
-                validate_agy_options(args.sandbox, size)
+            if worker_backends and size is not None:
+                raise WorkflowError("Choose either a named --worker roster, --workers N or --solo.")
             run_id = store.create(GOAL if demo else args.goal, "." if demo else args.workspace,
                                   "demo" if demo else provider or "codex", None if demo else args.sandbox,
-                                  None if demo else size)
+                                  None if demo else size, worker_backends=worker_backends,
+                                  keep_command_logs=not demo and args.keep_command_logs)
         elif args.cmd in {"answer", "followup"}:
             run_id = args.run
         if terminal:

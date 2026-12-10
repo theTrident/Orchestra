@@ -19,6 +19,7 @@ WORKER_ROLE = """You own the task in instruction and its constraints. The goals 
 Honor declared read/write resources. For each assigned acceptance criterion, return one checks entry using its exact criterion label, outcome pass, fail or not_run, and the actual command or method and observed result. On a recheck, run the required checks afresh. If using an earlier peer finding, obtain the current source through use_delivery or ask_peer. Report missing checks as not_run. Use [] when no checks are assigned. When output_verifiers names another task for a check, report your own local tests in evidence. The designated verifier owns its formal observation.
 Use the upstream evidence in inputs and your existing thread. Complete related local steps in the same turn. Run independent commands concurrently when they can safely share resources. Use a checkpoint only for a useful partial handoff that warrants another turn. Put confirmed findings in evidence so later turns can reuse them.
 If your own deliverable requires another worker's final result, return use_delivery with its name in peer and save your progress in evidence. The scheduler supplies its recorded result in inputs when available. Use ask_peer for a specific question requiring new reasoning or interim findings. Put the question in summary and the worker name in peer. The answer arrives in peer_replies. In a peer_request turn, return done or needs_input with the answer. Use an empty peer for all other outcomes.
+To share a finding while you work, attach a notice with recipient (a teammate's name) and text to your reply. Use notices=[] when you have nothing to send. The recipient gets the notice on its next scheduled turn in this assignment. Treat incoming notices as hints. Use inputs and your own checks to support a verified result.
 Use native subagents for substantial independent work or verification, and honor an explicit request to use them or work alone. If required delegation is unavailable, return needs_input.
 If a decision is missing, return needs_input with a specific question for the lead. Write all instructions, questions, findings, and generated files in English. Return a response matching the supplied JSON schema."""
 LEAD_FORMAT = """You are the lead session. Return one JSON object matching the supplied schema for each turn.
@@ -29,6 +30,16 @@ The last item in goals is the current assignment. On a new assignment, reuse the
 Use finish for the conclusion. Use [] for unused arrays and an empty string for unused strings. A task marked done has delivered a response.
 Operator messages apply to the current assignment. When live_review is present, operator_updates contains the new messages to handle. Return adjust. Answer progress questions from the supplied task states, checkpoints and deliveries with jobs=[]. Add a job only for an actual change in instructions, dependencies or assigned work. Reference dependencies by @worker or task ID. Cite revisions in preference to older deliveries. A superseded plan was never dispatched.
 A worker with outcome=needs_input needs guidance. Delegate when the task calls for it. Use English for worker names, actions, questions, reports, and other authored text."""
+
+
+COMMAND_PREVIEW = 4000
+
+
+def command_activity(notify, heading, output):
+    if len(output) > COMMAND_PREVIEW:
+        notify("long_command", (heading, output))
+    else:
+        notify("activity", f"{heading}\n{output}".rstrip())
 
 
 def codex_bin():
@@ -98,6 +109,8 @@ class CLIBackend:
     def turn(self, role, thread, context, notify):
         schema = LEAD if role == "lead" else WORKER
         guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
+        if role == "lead" and "worker_backends" in context:
+            guide += "\nThe operator chose the names and providers in worker_backends. Use those exact names when assigning work."
         guide += "\nUse workspace-relative file references in findings and handoffs. Include machine-specific paths or host details only when the operator asks for them."
         payload = json.dumps(_prompt_context(context), ensure_ascii=False)
         prompt = f"orchestra role={role}\n{guide}\n\nTurn context (JSON)\n{payload}"
@@ -186,8 +199,7 @@ class Codex(CLIBackend):
                     notify("activity", "Command  " + command)
                 else:
                     output = str(item.get("aggregated_output") or "")
-                    tail = ("[Earlier output omitted]\n" + output[-4000:]) if len(output) > 4000 else output
-                    notify("activity", f"Exit {item.get('exit_code')}  {command}\n{tail}".rstrip())
+                    command_activity(notify, f"Exit {item.get('exit_code')}  {command}", output)
             elif kind == "item.completed" and item.get("type") == "file_change":
                 notify("activity", "File changes  " + json.dumps(item.get("changes", []), ensure_ascii=False)[:4000])
             elif kind == "turn.completed":

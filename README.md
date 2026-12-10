@@ -1,6 +1,6 @@
 # Orchestra
 
-Give a task to a lead session in Codex or Google Antigravity CLI. The lead can complete it directly or assign independent work to persistent workers. It routes results between sessions and asks you to decide unresolved questions. A worker can use native subagents for independent work or an explicit verification request. When a task finishes, the same team can take the next assignment.
+Orchestra lets you run a team of Codex and Google Antigravity CLI sessions from one terminal. Give an assignment to the lead. The lead can do the work, delegate it to workers, or ask you for a decision. Each worker keeps its own session and can call its provider's native subagents. You can reuse the team for the next assignment.
 
 ## How a team works
 
@@ -14,7 +14,7 @@ flowchart TD
     Runner <-->|Save or recover| State[("Run history")]
 ```
 
-A worker is a provider session with a saved ID. You can operate the team from one terminal and inspect a worker as needed. The following example shows how two workers cooperate on a changed artifact.
+When one worker needs another worker's result, the lead declares a dependency. In this example, the test worker receives the build worker's delivery before it checks the artifact.
 
 ```mermaid
 sequenceDiagram
@@ -31,13 +31,16 @@ sequenceDiagram
     alt Artifact still matches the verified version
         L->>R: Finish the assignment
     else Artifact has changed
-        L->>R: Recheck T2 against the new artifact
+        L->>R: Assign the build worker to deliver the changed artifact
+        R->>B: Recheck the producer job
+        B-->>R: Deliver the current version
+        R->>T: Verify that delivery
     end
 ```
 
 ## Get started
 
-From a checkout of this version, run the installer with Python 3.10 or later.
+With Python 3.10 or later installed, run the installer from the Orchestra checkout.
 
 ```bash
 ./install
@@ -45,23 +48,38 @@ From a checkout of this version, run the installer with Python 3.10 or later.
 
 The installer links the checkout to `~/.local/bin/orchestra`. The previous command name, `codex-work`, remains available for existing scripts and saved runs. Keep the checkout in place. If the command directory is missing from your Bash or Zsh path, the installer adds it for new terminals. You can also run `./orchestra` directly from the checkout.
 
-In the directory where you want the workers to work, run the following command and describe your task at the prompt. New teams use the local Codex sign-in by default.
+From your project directory, start Orchestra and enter your task at the prompt. By default, the lead and workers use your local Codex sign-in.
 
 ```bash
 orchestra
 ```
 
-For a Gemini team, sign in to Google Antigravity CLI (`agy`) on the same machine, then run:
+If you want the whole team to use Antigravity, sign in to its CLI (`agy`) on the same machine.
 
 ```bash
 orchestra --backend agy
 ```
 
-You can also type `/backend agy` at the first prompt, or use `orchestra start --backend agy --workers 2 --batch 'YOUR TASK'`. Each team keeps its provider. New Antigravity runs live under the state directory's `antigravity/` subdirectory so a first-version launcher only discovers Codex and demo teams. `orchestra resume` reopens the lead and workers on that provider, including Codex teams saved by the first version.
+You can also select Antigravity with `/backend agy` at the initial prompt. For a two-worker Antigravity team in batch mode, use `orchestra start --backend agy --workers 2 --batch 'YOUR TASK'`.
+
+### Use Codex to write and Antigravity to review
+
+Sign in to both CLIs on the machine that runs Orchestra. From your project directory, start a team with a Codex lead, a Codex writer, and an Antigravity reviewer.
+
+```bash
+orchestra start --backend codex --worker writer=codex --worker reviewer=agy \
+  'Assign writer to fix the failing test. After writer delivers the fix, have reviewer inspect the diff and rerun the test.'
+```
+
+`--backend` selects the lead's provider. With `--worker NAME=BACKEND`, list every worker once, including workers that use the lead's provider. This fixes the worker names and providers for the run. You can also pass these options to `orchestra` and enter the assignment at the prompt. To see each worker's provider, run `orchestra status`.
+
+### Work with the team
 
 At **Lead**, type an update even while workers are running. `Saved` confirms receipt, and `Review` and `Adjusted` show the lead handling it. Under **Team activity**, `Working` names the worker and its inputs, and `Received` marks a delivery. Under **Your decision**, enter an option number or answer in your own words. After **Lead conclusion**, type another task for the same team.
 
-The lead chooses how much help it needs by default. For a short walkthrough it can read the checkout and answer in the same turn. For strict solo execution on Codex, use `orchestra --solo` or enter `/solo` at the initial prompt. Solo runs support decisions, follow-ups, and resume. To choose a fixed team, use `orchestra --workers 3` or enter `/workers 3`. The first dispatch names that many workers in addition to the lead. Dependencies determine which can work concurrently.
+By default, the lead chooses how many workers to use. For a short walkthrough, it can read the checkout and answer in one turn. To let a Codex lead work alone, use `orchestra --solo` or enter `/solo` at the initial prompt. You can still answer questions and resume the lead for a follow-up.
+
+To specify only the worker count, use `orchestra --workers 3` or enter `/workers 3`. The lead names three workers on its first dispatch. Their dependencies and resource claims determine which workers can run together.
 
 | While the team works | Effect |
 | --- | --- |
@@ -77,7 +95,7 @@ In a regular WSL or Linux terminal, `/worker T1` opens live activity in the same
 
 With redirected input or output, `/worker T1` prints a snapshot. From a second terminal, use `orchestra worker T1` for a snapshot or add `--watch` to follow commands, checkpoints, peer exchanges and deliveries. `/help` lists the in-session commands.
 
-In a split tmux pane, prompts wrap to the available width and short windows use tighter spacing. Earlier activity stays in scrollback, and commands in the conclusion keep their spacing for copying. Set `NO_COLOR=1` for a static monochrome display.
+In a split tmux pane, prompts wrap to the available width and short windows use tighter spacing. Earlier activity stays in scrollback, and commands in the conclusion keep their spacing for copying. Set `NO_COLOR=1` to turn off colors and the elapsed-time footer. The terminal still displays new activity.
 
 | To | Run |
 | --- | --- |
@@ -110,19 +128,27 @@ orchestra start 'Review the sample in this directory and report your findings' \
   --workspace /path/to/sample --sandbox read-only
 ```
 
-All sessions use the directory specified by `--workspace`. It defaults to the directory where you start the launcher. With Codex, the launcher inherits the Codex sandbox configuration. Pass `--sandbox workspace-write` for a task that needs to modify the workspace. The runner looks for `codex` on `PATH`. You can set `ORCHESTRA_CODEX_BIN` to a specific executable. Sign-in and workspace access belong to the machine running the launcher.
+All sessions share the directory you specify with `--workspace`. The default is the directory where you start Orchestra. Codex sessions inherit the local Codex sandbox settings. If every session uses Codex, you can request write access with `--sandbox workspace-write`. Orchestra looks for `codex` on `PATH`. To select a specific executable, set `ORCHESTRA_CODEX_BIN`. Each provider uses the sign-in and workspace access available on that machine.
 
 Orchestra identifies the workspace as `.` in prompts to both providers. File resources in assignments and recalled tasks use paths relative to that directory. Task text and previously recorded evidence are passed through as written. The CLI runs in the actual workspace and can see its path through its own environment or tools.
 
-Each run creates one lead session. Each worker name maps to a Codex thread ID or an Antigravity conversation ID. Automatic teams can run four workers concurrently. A job can depend on a sibling from the first dispatch or gain a dependency during execution. It receives the full upstream delivery. A completed delivery stays in the history when a revised check is needed.
+Each run has one lead session. Orchestra identifies a Codex session by its thread ID and an Antigravity session by its conversation ID. Teams with automatic sizing can run up to four workers concurrently. A job can declare a dependency in the first dispatch or request one during execution. The dependent worker receives the full delivery. If a check needs to run again, the earlier delivery stays in the run history.
 
-A worker that discovers a dependency mid-task can save its progress and request a named worker's delivery. The scheduler forwards the recorded result as an input as soon as it is available. A question that needs fresh analysis or partial findings goes to the peer's own thread and resumes the requester with its reply. A running worker finishes its current turn before it picks up an update.
+| What the worker needs | How to communicate |
+| --- | --- |
+| Share a finding and continue working | Attach a notice to an ordinary reply. For example, the writer can tell the reviewer which test reproduces a failure. |
+| Get an answer to a new question | Use `ask_peer`. The scheduler resumes the worker that asked once its colleague replies. |
+| Use a colleague's completed result | Use `use_delivery`. The scheduler supplies the recorded delivery as a task input when it becomes available. |
+
+A notice goes to one named worker on its next scheduled turn in the same assignment. If that worker has no further turn, the notice stays unread. Sending the same text to the same worker again from the same task revision keeps the original notice ID.
+
+Use `/worker NAME` to inspect notices. Orchestra marks a notice as received when it saves the recipient's successful turn. If that turn fails before confirmation, a retry can include the same notice ID. A notice supplies context. Required checks still use the task's acceptance criteria.
 
 For parallel work, the lead declares the files, directories or named resources (such as `@test-device`) that each worker reads or writes. The scheduler allows concurrent readers and makes a writer wait for conflicting access within the same team. Acceptance files automatically count as reads. Separate teams and tools launched outside Orchestra can still change those files.
 
 For verifiable work, the lead can name required checks and the files or operator decisions they cover. The worker supplies the method, observation and outcome. Orchestra records SHA-256 digests of relevant regular files and verifies the recorded inputs before the lead concludes. A revised upstream delivery can invalidate downstream evidence even if its original observation was accurate. The lead can request a recheck, ask you for a decision, or close the assignment with outstanding checks listed explicitly.
 
-For a build-and-test handoff, ask one worker to edit the files and another to verify the delivered version. In the same dispatch, the lead puts the output checks on the writer and names it in the dependent verifier's `verify_outputs_of`. Orchestra records the files and decisions at delivery and compares them with the verifier's observations. A fresh recheck with explicit reads and an empty write list lets other readers share the original file scope.
+For a build-and-test handoff, ask one worker to edit the files and another to verify the delivered version. In the same dispatch, the lead declares the output checks on the writer's job. The verifier's job depends on the writer and lists the writer in `verify_outputs_of`. Orchestra records the file digests and decisions at delivery. It checks that the verifier examined that version. On a recheck, explicit reads and an empty write list let other workers read the same files concurrently.
 
 On subsequent assignments the lead receives summaries of older deliveries and can request the full records by ID. The worker receives complete deliveries for its declared inputs. You can inspect the same records from the shell.
 
@@ -139,35 +165,64 @@ The design review compares window layouts, describes session ownership, and reco
 
 DeepSeek Harness's Super-agent prototype keeps a main routing session, records worker reports by work item, and gives questions for a person more visibility than routine progress. Orchestra uses a similar distinction in the terminal. `/worker` and `/evidence` read the run record, while a numbered question asks the operator for a decision. The prototype also gives each work item a directory. Orchestra's workers share the selected workspace and coordinate declared access to files and devices. [Super-agent execution](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/003-execution.md) · [Super-agent architecture diagrams](https://github.com/deepseek-ai/dsh-superagent-prototype/blob/main/docs/007-architecture.md)
 
-The design draws on Claude Code's agent teams and subagents. The project skill guides delegation and operator decisions. The Python runner handles concurrent execution, dependency handoffs, and thread resumption. tmux displays the interaction. Codex thread IDs identify sessions. [Agent teams](https://code.claude.com/docs/en/agent-teams) · [Subagents](https://code.claude.com/docs/en/sub-agents) · [Skills](https://code.claude.com/docs/en/skills)
+The design draws on Claude Code's agent teams and subagents. The project skill guides delegation and operator decisions. The Python runner schedules concurrent jobs, passes deliveries to dependent workers, and resumes provider sessions. tmux displays the interaction. [Agent teams](https://code.claude.com/docs/en/agent-teams) · [Subagents](https://code.claude.com/docs/en/sub-agents) · [Skills](https://code.claude.com/docs/en/skills)
 
 ## Answer a question or resume a run
 
-`orchestra` starts a fresh team. To reuse a team, run `orchestra resume` in the same working directory. A waiting team shows its open question. A finished team prompts for its next task. You can give it a new objective or build on earlier results. The lead retains its thread and worker roster. It can resume existing workers, route their earlier and current deliveries, and add a worker for a new role. Each saved job has a stable ID, and earlier conclusions remain in the run's event history.
+`orchestra` starts a new team. To continue with a saved team, run `orchestra resume` in the same project directory. If the team is waiting for a decision, Orchestra shows the open question. If the assignment is complete, interactive mode prompts for the next assignment.
+
+When the lead or a worker takes another turn, Orchestra uses that session's saved provider and ID. For example, a returning Antigravity reviewer receives the new input in its original conversation. With automatic team sizing, the lead can add a worker for a new role. Earlier jobs keep their IDs, and the run history retains earlier conclusions.
 
 When the directory has several teams, interactive `resume` lists them by number, with unfinished work first. Press Enter for the first team or choose an older one. `status` shows unfinished runs, or the most recently updated completed run if there are none. It lists all matches on a tie.
 
-The launcher also prints a run ID. Use an explicit ID to inspect a run from a different directory or to target one in a script. A JSON query and a batch resume require an ID when several runs match.
+The launcher prints a run ID. Use it to select the same team from another directory or from a script. If several runs match, both a JSON query and a batch resume require the ID.
+
+For the offline venue demo, replace `RUN_ID` with the ID printed by `orchestra demo --batch`. The first question is `Q1`. Option `2` selects capacity. After that assignment finishes, the demo accepts a guest count for the next one.
 
 ```bash
 orchestra list
 orchestra status RUN_ID --json
-orchestra answer RUN_ID Q1 'Prioritize capacity for this event' --batch
-orchestra followup RUN_ID 'Explain the price difference using the earlier quotes' --batch
+orchestra answer RUN_ID Q1 2 --batch
+orchestra followup RUN_ID 125 --batch
 ```
 
-An answer applies to the current task. To save a preference, enter `/remember Prefer capacity when choosing a venue` at the decision prompt, or add `--remember 'Prefer capacity when choosing a venue'` to `answer`. This preference applies to the workspace and backend. To reuse a project rule across both Codex and Antigravity in this workspace, enter `/remember-project RULE` or pass `--remember-project RULE` with your answer. The question ID prevents a late answer from overriding a newer decision.
+The question ID ties your answer to the open question. At a decision prompt, `/remember RULE` uses the same text as your answer and your saved preference. In a script, supply the answer and the preference separately.
 
-`--batch` runs until a decision is needed or the task finishes, then returns to the shell. Keep the runner active while work is underway. You can detach from tmux and reattach later. New installations store runs in `~/.local/state/orchestra` and respect `XDG_STATE_HOME`. Existing installations can resume earlier teams. Set `ORCHESTRA_HOME` to choose an explicit state directory. It records thread IDs, dependencies, deliveries, decisions, and events.
+| Scope | At the decision prompt | Option after `orchestra answer RUN_ID QUESTION_ID 'ANSWER'` |
+| --- | --- | --- |
+| Sessions that use the lead's provider in this workspace | `/remember RULE` | `--remember 'RULE'` |
+| Sessions that use any provider in this workspace | `/remember-project RULE` | `--remember-project 'RULE'` |
 
-After an interruption, inspect `orchestra status` and any files the worker wrote. When ready, run `orchestra resume --retry` in that workspace. The scheduler reuses confirmed deliveries and retries unconfirmed turns. A worker may have written files before its delivery was recorded.
+For example, if the lead uses Codex, a Codex writer receives its saved provider preferences. To give an Antigravity reviewer the same rule, save it as a project preference. At a rework decision, choose whether to stop or continue once. Orchestra accepts preferences at ordinary decision prompts.
+
+`--batch` returns to the shell when the run needs a decision or the assignment finishes. Keep the runner active while work is underway. You can detach from tmux and reattach later.
+
+Orchestra saves session IDs, dependencies, deliveries, decisions, and events in the state directory. New installations use `~/.local/state/orchestra` by default and respect `XDG_STATE_HOME`. To choose a state directory, set `ORCHESTRA_HOME`. Existing installations can resume earlier teams. Orchestra stores teams created with `--worker` under `named-teams/`. Antigravity teams created without an explicit roster use `antigravity/`.
+
+If a run stops early, inspect it with `orchestra status RUN_ID`.
+
+| Condition | What to do |
+| --- | --- |
+| An open question | Use `orchestra resume RUN_ID` to answer interactively. In a script, use `orchestra answer RUN_ID QUESTION_ID 'ANSWER' --batch`. |
+| An interrupted or failed turn | Inspect the workspace for changes the turn already made. To retry unconfirmed turns, run `orchestra resume RUN_ID --retry`. Orchestra reuses confirmed deliveries. |
+| An active driver | Use `orchestra status RUN_ID` to inspect progress. To send instructions, return to the terminal running that driver. |
 
 When the terminal disconnects, the driver terminates its active processes. If the driver is forcibly killed, a surviving execution process holds the run lock until it exits. If one run has a damaged state file, `list` identifies the affected run and other runs can continue.
 
 ## Verify your installation
 
+From your project directory, check the installed version and run the offline demo in batch mode.
+
 ```bash
-orchestra demo
+orchestra --version
+orchestra demo --batch
+```
+
+The demo prints a run ID and returns to the shell at the first venue question. To finish the demo, answer that question using the printed ID. [Batch example](#answer-a-question-or-resume-a-run)
+
+From the **Orchestra checkout**, run its test suite.
+
+```bash
 python3 -m unittest discover -s tests -q
 ```
 
@@ -182,11 +237,11 @@ The demo runs offline. The test guide covers the offline suite, the tmux interfa
 
 ## Antigravity and saved handoffs
 
-The Antigravity adapter uses the installed `agy` binary, or the executable selected by `ORCHESTRA_AGY_BIN`. It passes the turn schema to headless mode, records the conversation ID on startup, and resumes that exact ID for each subsequent turn. Worker views show tool activity and native child conversation IDs when the CLI reports them. An interrupted or failed turn can be retried with `orchestra resume --retry`. [Google Antigravity headless interface](https://antigravity.google/docs/cli/headless/)
+To select a specific Antigravity executable, set `ORCHESTRA_AGY_BIN`. Otherwise, the adapter uses the installed `agy` command. It sends the expected response schema to the CLI and records the conversation ID. On the next turn, it resumes that conversation. When the CLI reports tool activity or native subagent IDs, the worker view displays them. [Google Antigravity headless interface](https://antigravity.google/docs/cli/headless/)
 
-The adapter requests the native Antigravity terminal sandbox and honors its permission settings. Antigravity CLI 1.5.22 has no equivalent guarantee for the two explicit Codex `--sandbox` levels or the strict no-subagent `--solo` switch. For an Antigravity team, omit these options. Automatic mode lets the lead finish a small assignment itself. `--workers 1` requests one named worker in addition to the lead. [Antigravity CLI permissions](https://antigravity.google/docs/cli-permissions)
+If the lead or any worker uses Antigravity, omit `--sandbox`. Orchestra requests Antigravity's native terminal sandbox. If you specify a Codex sandbox level for that team, Orchestra rejects the command before it starts a session. Antigravity CLI 1.5.22 cannot enforce Orchestra's strict `--solo` setting. For strict solo execution, use a Codex lead. [Google Antigravity CLI permissions](https://antigravity.google/docs/cli-permissions)
 
-To verify the backend on a signed-in machine, run `python3 tests/test_agy_workflow.py --live`. A fictional shipping team checks an order with a native child, sends a count to the packing worker, asks the operator for a carton size, and reuses its sessions after a late delivery. The ordinary offline test suite exercises the same workflow and a provider outage using a local fixture.
+Run the provider tests from the Orchestra checkout. If you are signed in to Antigravity, run `python3 tests/test_agy_workflow.py --live` to test an Antigravity team. The shipping exercise checks a handoff, an operator decision, and session reuse after a late delivery. One worker calls a native subagent. To test a Codex writer and an Antigravity reviewer offline, run `python3 -B tests/test_worker_backends.py`. That test runs both adapters with simulated CLI executables. [Testing guide](docs/testing.md)
 
 For a public issue or discussion, start with `orchestra report`. Its Markdown uses workspace-relative file references and masks recognized machine paths and local endpoints. Review the report for confidential project names, credentials and operator-provided text before sharing. `status --json`, `evidence`, terminal transcripts and the run directory contain local diagnostic data. New run directories include a Git ignore file to keep them out of an ordinary `git add`.
 

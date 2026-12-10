@@ -10,7 +10,7 @@ from pathlib import Path
 from textwrap import wrap
 
 from .live_input import LiveInput
-from .watch import inspect_worker, task_status
+from .watch import inspect_worker, status_attention, task_status
 
 def cells(text):
     width = 0
@@ -142,6 +142,8 @@ class Terminal:
         size = state.get("team_size")
         if size is not None:
             self.row("Team", "Lead only" if size == 0 else f"{size} worker{'s' if size != 1 else ''}", "1")
+        if state.get("worker_backends"):
+            self.row("Workers", ", ".join(f"{name}={provider}" for name, provider in state["worker_backends"].items()), "1")
         if show_task:
             goal = preview(state["goals"][-1], max(1, self.width - 11), self.ending)
             self.row(f"Task {len(state['goals'])}", goal, "1")
@@ -191,6 +193,11 @@ class Terminal:
     def status(self, state, phase, resume):
         self.session(state, show_task=False)
         self.row("Status", phase, "1")
+        attention = status_attention(state)
+        if attention:
+            self.heading("Needs attention", code="1;33")
+            for line in attention:
+                self.prose(line)
         self.row("Workspace", state["workspace"], "1")
         self.row(f"Task {len(state['goals'])}", state["goals"][-1], "1")
         if state["error"]:
@@ -212,9 +219,10 @@ class Terminal:
                     self.prose(status, "  ")
                 result = task.get("result") or {}
                 self.prose(result.get("summary") or task["instruction"], "  ")
-        self.outcome(state)
         if state["phase"] == "waiting":
             self.prose("To answer, run " + resume + ".")
+        elif state["phase"] == "done":
+            self.conclusion(state["result"])
 
     def teams(self, title, runs, progress, numbered=False):
         self.heading(title)

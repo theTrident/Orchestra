@@ -9,9 +9,11 @@ import sys
 import termios
 import time
 import tty
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .command_logs import view_logs
 from .coordination import find_task
 from .evidence import review_issues
 from .history import recall
@@ -35,6 +37,48 @@ def task_status(state, task, *, elapsed=False):
         if request:
             return f"waiting for {request['worker']} to answer {request['id']}"
     return task["status"]
+
+
+def status_attention(state):
+    """Operator actions recorded in this snapshot. Ordinary scheduler waits stay in the roster."""
+    lines = []
+    if state["lead"]["status"] == "error":
+        lines.append("Lead turn failed. Inspect the run error before resuming.")
+    for item in (*state["tasks"], *state.get("peer_requests", [])):
+        if item["status"] == "error":
+            task_id = item.get("target_task", item["id"])
+            lines.append(f"{item['id']} ({item['worker']}) failed. Inspect /worker {task_id} before retrying.")
+    if state.get("error") and not lines:
+        lines.append("Inspect the run error before resuming.")
+    if state["phase"] == "waiting":
+        question = state["questions"][-1]
+        lines.extend(question_lines(question, prefix="Answer "))
+    if state.get("acceptance_status") == "incomplete" and state["phase"] == "done":
+        lines.append("Review the handoff for this incomplete assignment.")
+    return lines
+
+
+def question_lines(question, *, prefix=""):
+    yield f"{prefix}{question['id']}  {plain(question['text'])}"
+    for number, option in enumerate(question["options"], 1):
+        yield f"  {number}. {plain(option)}"
+    if question["recommendation"]:
+        yield "Recommendation   " + plain(question["recommendation"])
+
+
+def _notice_lines(state, task):
+    notices = state.get("worker_notices", [])
+    if not notices:
+        return
+    latest = find_task(state, "@" + task["worker"], current=True)
+    for notice in notices:
+        pending = (not notice["received"] and latest is task and notice["recipient"] == task["worker"]
+                   and notice["assignment"] == task.get("assignment", 1))
+        if not pending and task["id"] not in (notice["source_task"], notice.get("received_task")):
+            continue
+        status = "received in " + notice["received_task"] if notice["received"] else "unread"
+        yield (f"Notice {notice['id']}  {notice['sender']} ({notice['source_task']}) -> {notice['recipient']}"
+               f"  [{status}]  {notice['text']}")
 
 
 def worker_view(state, selector="", *, checkpoints=False):
@@ -72,6 +116,7 @@ def worker_view(state, selector="", *, checkpoints=False):
             if msg.get("result"):
                 lines.append("  Reply  " + msg["result"]["summary"])
                 lines.extend("    " + value for value in msg["result"]["evidence"])
+    lines.extend(_notice_lines(state, t))
     if t.get("error"):
         lines.append("Error  " + t["error"])
     return "\n".join(lines)
@@ -88,15 +133,29 @@ def evidence_view(state, references, check=False):
     return json.dumps(records, ensure_ascii=False, indent=2)
 
 
+def task_logs(store, run_id, task_id, log_id=None):
+    state = store.read(run_id)
+    if not any(task["id"] == task_id for task in state["tasks"]):
+        raise WorkflowError("Choose a task ID from this run, for example T1.")
+    if not state.get("keep_command_logs"):
+        raise WorkflowError("Command log capture is off for this run. Start a run with --keep-command-logs to save long worker output.")
+    return plain(view_logs(store.directory(run_id), task_id, log_id))
+
+
 def inspection(store, run_id, text, active, inline=None):
     command, _, arg = text.partition(" ")
     if command == "/help":
         return ("Type a message to the lead while it works. /next TASK queues work. /after WORKER SOURCE adds a dependency. "
                 "/workers lists the team. /worker NAME opens its view. /status shows progress. /report shows the handoff. "
-                "/evidence T1 reads the full delivery. "
+                "/evidence T1 reads the full delivery. /logs T1 lists saved command output. "
                 "/lead TEXT adds context at a decision. /remember RULE and /remember-project RULE save a preference with an answer.")
     if active and command == "/quit":
         return "Detach tmux to leave the team running. Ctrl-C interrupts the current turn."
+    if command == "/logs":
+        parts = arg.split()
+        if len(parts) not in (1, 2):
+            raise WorkflowError("Use /logs TASK [LOG_ID], for example /logs T1.")
+        return task_logs(store, run_id, *parts)
     if command not in ("/workers", "/worker", "/status", "/report", "/evidence"):
         return None
     state = store.read(run_id)
@@ -112,7 +171,11 @@ def inspection(store, run_id, text, active, inline=None):
         return open_worker(store, state, arg.strip(), inline)
     roster = worker_view(state, checkpoints=command == "/status")
     if command == "/status":
-        return f"Task {len(state['goals'])}  {state['phase']}  |  {len(state.get('queued_tasks', []))} queued\n" + roster
+        rows = [f"Task {len(state['goals'])}  {state['phase']}  |  {len(state.get('queued_tasks', []))} queued"]
+        attention = status_attention(state)
+        if attention:
+            rows.extend(["Needs attention", *attention, "Workers"])
+        return "\n".join([*rows, roster])
     return roster
 
 
@@ -228,25 +291,27 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
         nonlocal position
         if not path.is_file():
             return
-        with path.open(encoding="utf-8") as stream:
+        recent = deque(maxlen=8)
+        emit = recent.append if initial else show
+        with path.open("rb") as stream:
             stream.seek(position)
-            rows = []
-            while line := stream.readline():
-                if not line.endswith("\n"):
+            for line in stream:
+                if not line.endswith(b"\n"):
                     break
-                position = stream.tell()
+                position += len(line)
                 try:
                     item = json.loads(line)
                 except ValueError:
                     continue
                 if not pinned or item["task"] == selector:
-                    rows.append(f"{item['at'][11:19]}  {item['task']}  {item['text']}")
-            for row in rows[-8:] if initial else rows:
-                show(row)
+                    emit(f"{item['at'][11:19]}  {item['task']}  {item['text']}")
+        for row in recent:
+            show(row)
 
     traces(initial=True)
     if not watch:
         return
+    shown_notices = set(_notice_lines(state, target))
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     settings = termios.tcgetattr(fd) if fd is not None else None
     if settings:
@@ -268,6 +333,10 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
             stamp = current
             state = store.read(run_id)
             target = worker_target(state, selector)
+            for line in _notice_lines(state, target):
+                if line not in shown_notices:
+                    show(line)
+                    shown_notices.add(line)
             wait = wait_reason(target)
             if wait != last_wait:
                 show(f"{target['id']}  {task_status(state, target, elapsed=True)}")
