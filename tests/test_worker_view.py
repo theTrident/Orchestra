@@ -9,18 +9,172 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack, contextmanager
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 from orchestra_core.store import Store
-from orchestra_core.watch import inspect_worker, inspection, status_attention
+from orchestra_core.watch import inspect_worker, inspection, status_attention, worker_view
 
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkerViews(unittest.TestCase):
+    def test_pipe_keeps_following_after_a_sibling_failure(self):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as driver:
+            store = Store(Path(folder) / "state")
+            run = store.create("Inspect two builds", folder, "demo")
+            driver.enter_context(store.lock(run))
+            state = store.read(run)
+            task = dict(id="T1", worker="writer", status="running", inputs=[], instruction="Compile")
+            state.update(phase="workers", workers={"writer": {}, "checker": {}}, error="T2 failed",
+                         tasks=[task, dict(id="T2", worker="checker", status="error", inputs=[], instruction="Check")])
+            store.save(state)
+
+            def finish(_delay):
+                self.assertEqual(task["status"], "running")
+                store.trace(run, "writer", dict(at=state["created"], task="T1", text="Finished compilation"))
+                task.update(status="done", result=dict(summary="Published artifact", evidence=[]))
+                state["events"].append(dict(at=state["created"], kind="delivered", actor="writer", task="T1", text="Delivered"))
+                store.save(state)
+                driver.close()
+
+            output = StringIO()
+            with patch.object(sys, "stdin", StringIO()), patch("orchestra_core.watch.time.sleep", side_effect=finish):
+                inspect_worker(store, run, "writer", watch=True, stream=output)
+            self.assertEqual(output.getvalue().count("Finished compilation"), 1)
+            self.assertEqual(output.getvalue().count("Delivery T1  Published artifact"), 1)
+            self.assertNotIn("Driver stopped.", output.getvalue())
+
+    def test_stopped_driver_after_sibling_failure_reports_only_running_turns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state")
+            run = store.create("Inspect interrupted build and review", folder, "demo")
+            state = store.read(run)
+            state.update(phase="workers", error="T3 failed",
+                         workers={"build": {}, "review": {}, "test": {}, "writer": {}})
+            for tid, worker, status in (("T1", "build", "running"), ("T2", "review", "done"),
+                                        ("T3", "test", "error"), ("T4", "build", "ready"),
+                                        ("T5", "writer", "waiting_peer")):
+                state["tasks"].append(dict(id=tid, worker=worker, status=status, inputs=[], instruction="Check"))
+            state["peer_requests"] = [dict(id="P1", requester="T5", source="writer", target_task="T2",
+                                           worker="review", status="running", question="Review the build?")]
+            with store.lock(run):
+                store.save(state)
+            for selector in ("T1", "build", "T2", "review", "T3", "test", "T4", "T5"):
+                with self.subTest(selector=selector), patch.object(sys, "stdin", StringIO()):
+                    output = StringIO()
+                    inspect_worker(store, run, selector, watch=True, stream=output)
+                    expected = 1 if selector in ("T1", "build", "T2", "review") else 0
+                    self.assertEqual(output.getvalue().count("Driver stopped."), expected)
+
+    def test_pipe_drains_a_final_trace_written_between_polls(self):
+        for phase in ("waiting", "done"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                store = Store(Path(folder) / "state")
+                run = store.create("Check the final compiler output", folder, "demo")
+                state = store.read(run)
+                task = dict(id="T1", worker="build", status="running", inputs=[], instruction="Compile")
+                state.update(phase="workers", workers={"build": {}}, tasks=[task])
+                store.save(state)
+                path = store.trace_path(run, "build")
+                store.trace(run, "build", dict(at=state["created"], task="T1", text="Started compilation"))
+                original_open = Path.open
+                reads = 0
+
+                @contextmanager
+                def open_trace():
+                    nonlocal reads
+                    with original_open(path, "rb") as log:
+                        yield log
+                    reads += 1
+                    if reads == 2:  # The first live read completed just before the final write.
+                        store.trace(run, "build", dict(at=state["created"], task="T1", text="Final diagnostic"))
+                        task.update(status="done", result=dict(summary="Build complete", evidence=[]))
+                        state["events"].append(dict(at=state["created"], kind="delivered", actor="build", task="T1", text="Delivered"))
+                        state["phase"] = phase
+                        store.save(state)
+
+                def opened(file, *args, **kwargs):
+                    return open_trace() if file == path and args == ("rb",) else original_open(file, *args, **kwargs)
+
+                output = StringIO()
+                with (store.lock(run), patch.object(sys, "stdin", StringIO()), patch.object(Path, "open", opened),
+                      patch("orchestra_core.watch.time.sleep", side_effect=[None] * 4)):
+                    inspect_worker(store, run, "T1", watch=True, stream=output)
+                text = output.getvalue()
+                self.assertEqual(text.count("Final diagnostic"), 1)
+                self.assertEqual(text.count("Delivery  Build complete"), 1)
+                self.assertLess(text.index("Final diagnostic"), text.index("Delivery  Build complete"))
+
+    def test_snapshot_stops_after_six_matching_events_and_prints_them_in_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state")
+            run = store.create("Review build permissions", folder, "demo")
+            state = store.read(run)
+            state["workers"] = {"build": {}, "audit": {}}
+            for number, worker in enumerate(state["workers"], 1):
+                state["tasks"].append(dict(id=f"T{number}", worker=worker, status="done", inputs=[], instruction="Check"))
+
+            def event(kind, worker, tid, text):
+                return dict(kind=kind, actor=worker, task=tid, at=state["created"], text=text)
+
+            class ArchivedEvent(dict):
+                def __getitem__(self, key):
+                    raise AssertionError("Older events should remain untouched once the view is full")
+
+            state["events"] = [ArchivedEvent(event("thread", "build", "T1", "Old build")) for _ in range(100)]
+            for number in range(8):
+                state["events"].extend([event("permission", "build", "T1", f"Build {number}"),
+                                        event("permission", "audit", "T2", "Audit only"),
+                                        event("work", "build", "T1", "Started")])
+            expected = [f"{state['created'][11:19]}  permission  Build {n}" for n in range(2, 8)]
+            with patch.object(store, "read", return_value=state):
+                for selector in ("build", "T1"):
+                    with self.subTest(selector=selector):
+                        output = StringIO()
+                        inspect_worker(store, run, selector, stream=output)
+                        rows = [line for line in output.getvalue().splitlines() if line.startswith(state["created"][11:19])]
+                        self.assertEqual(rows, expected)
+
+    def test_trace_tail_finds_sparse_tasks_across_large_and_incomplete_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state")
+            run = store.create("Inspect compiler diagnostics", folder, "demo")
+            state = store.read(run)
+            state["workers"] = {"build": {"thread": "build"}}
+            for tid in ("T1", "T2"):
+                state["tasks"].append(dict(id=tid, worker="build", inputs=[], instruction="Compile", status="running"))
+            store.save(state)
+            at = state["created"]
+            rows = []
+            for batch in range(8):
+                rows.append(("T1", f"compiler pass {batch}"))
+                rows.extend(("T2", f"compiling module {batch}/{i}") for i in range(256))
+            rows.extend([("T1", "begin " + "\U0001f4c4" * 20000 + " end"), ("T2", "final module")])
+            path = store.trace_path(run, "build")
+            with path.open("wb") as trace:
+                for tid, message in rows:
+                    row = dict(at=at, task=tid, text=message)
+                    trace.write(json.dumps(row, ensure_ascii=False).encode() + b"\n")
+                trace.write(b"{malformed}\n\xff\n\n")
+                unfinished = dict(at=at, task="T1", text="unfinished" * 4000)
+                trace.write(json.dumps(unfinished).encode())
+            for selector in ("T1", "build"):
+                with self.subTest(selector=selector):
+                    output = StringIO()
+                    with patch("orchestra_core.watch.json.loads", wraps=json.loads) as decode:
+                        inspect_worker(store, run, selector, stream=output)
+                    expected = [f"{at[11:19]}  {tid}  {message}" for tid, message in rows
+                                if selector == "build" or tid == selector][-8:]
+                    emitted = [line for line in output.getvalue().splitlines() if line.startswith(at[11:19])]
+                    self.assertEqual(emitted, expected)
+                    if selector == "build":
+                        self.assertLess(decode.call_count, len(rows) // 2,
+                                        "The latest worker activity is available near the end of the trace")
+
     def test_trace_keeps_eight_matching_rows_then_streams_complete_new_rows(self):
         with tempfile.TemporaryDirectory() as folder:
             store = Store(Path(folder) / "state")
@@ -44,14 +198,22 @@ class WorkerViews(unittest.TestCase):
                     writer.write(row("T2", "other task"))
                 writer.write(first[:split])
             output = StringIO()
-            def finish_write(_delay):
-                with path.open("ab") as writer:
-                    writer.write(first[split:])
-                    for text in live[1:]:
-                        writer.write(row("T1", text))
+            loads = json.loads
+            appended = False
+            def append_during_scan(line):
+                nonlocal appended
+                if isinstance(line, bytes) and not appended:
+                    appended = True
+                    with path.open("ab") as writer:
+                        writer.write(first[split:])
+                        for text in live[1:]:
+                            writer.write(row("T1", text))
+                return loads(line)
+            def finish_run(_delay):
                 state["phase"] = "done"
                 store.save(state)
-            with patch.object(sys, "stdin", StringIO()), patch("orchestra_core.watch.time.sleep", side_effect=finish_write):
+            with (patch.object(sys, "stdin", StringIO()), patch.object(json, "loads", side_effect=append_during_scan),
+                  patch("orchestra_core.watch.time.sleep", side_effect=finish_run)):
                 inspect_worker(store, run, "T1", watch=True, stream=output)
             emitted = [line.split("  T1  ", 1)[1] for line in output.getvalue().splitlines() if "  T1  " in line]
             self.assertEqual(emitted, history[-8:] + live)
@@ -215,7 +377,7 @@ class WorkerViews(unittest.TestCase):
                     for _, output in views:
                         self.assertTrue(output.adjusted.wait(3))
                     for i, t in enumerate(state["tasks"], 1):
-                        t.update(status="done", result={"summary": f"result-{i}", "evidence": []})
+                        t.update(status="done", result={"summary": "Checks passed", "evidence": [f"report-{i}"]})
                         state["events"].append(dict(at=state["created"], kind="delivered", task=t["id"],
                                                     actor="audit", text=f"done-{i}"))
                         store.trace(run, "audit", dict(at=state["created"], task=t["id"], text=f"tail-{i}"))
@@ -230,7 +392,12 @@ class WorkerViews(unittest.TestCase):
             self.assertNotIn("waiting for T3", pinned)
             self.assertEqual(following.count("waiting for T3"), 1)
             self.assertNotIn("waiting for build to release ledger", following)
-            for field in ("permission", "command", "result", "tail"):
+            self.assertEqual([line for line in pinned.splitlines() if line.startswith("Delivery")],
+                             ["Delivery  Checks passed"])
+            self.assertEqual([line for line in following.splitlines() if line.startswith("Delivery")],
+                             ["Delivery T1  Checks passed", "Delivery T2  Checks passed"])
+            for field in ("permission", "command", "report", "tail"):
                 self.assertIn(f"{field}-1", pinned)
                 self.assertNotIn(f"{field}-2", pinned)
                 self.assertIn(f"{field}-2", following)
+            self.assertIn("Delivery T2  Checks passed", worker_view(state, "audit").splitlines())

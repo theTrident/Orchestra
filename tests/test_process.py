@@ -105,6 +105,10 @@ class ProcessRecovery(unittest.TestCase):
         blocked = self.run_cli("resume", run_id, "--batch")
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("active", blocked.stderr)
+        observed = subprocess.run([CLI, "worker", "T2", "--run", run_id, "--watch"], cwd=self.work, env=self.env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
+        self.assertEqual(observed.returncode, 0, observed.stderr)
+        self.assertIn(f"Driver stopped. Inspect saved progress with orchestra status {run_id}.", observed.stdout)
         self.assertEqual(json.loads(self.run_cli("status", run_id, "--json").stdout)["tasks"], checkpoint["tasks"])
         (self.work / "release").touch()
         def retry_required():
@@ -119,6 +123,39 @@ class ProcessRecovery(unittest.TestCase):
         proc.send_signal(signal.SIGHUP)
         self.assertEqual(proc.wait(timeout=7), 130)
         self.check_retry(checkpoint)
+
+    def test_terminal_observer_reports_each_interrupted_attempt_then_follows_delivery(self):
+        driver, checkpoint = self.parked_run()
+        run = checkpoint["id"]
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        output = self.work / "observer.out"
+        with os.fdopen(slave, "rb", buffering=0) as keyboard, output.open("wb") as log:
+            view = subprocess.Popen([CLI, "worker", "T2", "--run", run, "--watch"], cwd=self.work, env=self.env,
+                                    stdin=keyboard, stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(view.wait, timeout=5)
+        self.addCleanup(view.kill)
+        self.wait_for(lambda: "Live view. Press q" in output.read_text())
+        marker = f"Driver stopped. Inspect saved progress with orchestra status {run}."
+        for attempt in (1, 2):
+            if attempt == 2:
+                old_pid = (self.work / "waiting").read_text()
+                driver = self.start("resume", run, "--retry", "--batch")
+                self.wait_for(lambda: (self.work / "waiting").read_text().strip() not in ("", old_pid))
+            driver.kill()
+            self.assertEqual(driver.wait(timeout=6), -signal.SIGKILL)
+            self.wait_for(lambda: output.read_text().count(marker) == attempt)
+            # The orphaned fixture still holds the retry lease until its turn exits.
+            os.kill(int((self.work / "waiting").read_text()), signal.SIGTERM)
+            self.wait_for(lambda: "use orchestra resume --retry" in self.run_cli("resume", run, "--batch").stderr)
+
+        (self.work / "release").touch()
+        result = self.run_cli("resume", run, "--retry", "--batch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.wait_for(lambda: "Delivery " in output.read_text())
+        os.write(master, b"q")
+        self.assertEqual(view.wait(timeout=5), 0)
+        self.assertEqual(output.read_text().count(marker), 2)
 
     def test_parallel_conflicting_answers_commit_one_decision(self):
         result = self.run_cli("demo", "--batch")

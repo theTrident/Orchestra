@@ -136,11 +136,23 @@ orchestra status RUN_ID
 orchestra worker reviewer --run RUN_ID --watch
 ```
 
+Watching `reviewer` opens its latest task and follows notices the reviewer sends or receives across subsequent tasks. Each delivery includes its task ID, for example `Delivery T2`. Use `orchestra worker T2 --run RUN_ID --watch` to follow a single task.
+
 Both `/status` and `orchestra status RUN_ID` show **Needs attention** when the saved run calls for operator action. Answer the displayed question ID or inspect the failed task. If a peer request such as `P1` failed, the entry points to its worker task, such as `/worker T1`. From a shell, use `orchestra worker T1 --run RUN_ID`.
 
 A reviewer waiting for a writer's delivery appears in worker activity. The scheduler starts the reviewer when its dependencies and resources are available. Reading status uses the saved snapshot and starts no model turn.
 
 Without `--watch`, the worker command prints a snapshot. In an interactive tmux session, `/worker` opens or reuses a separate window. The worker view is read-only. Return to the driver terminal to change the assignment. Only one driver can own a run at a time. If you see `active driver`, keep using the existing driver or inspect the run with `status`. Separate runs can use the same workspace. Give concurrent editing teams separate worktrees if their edits must stay independent.
+
+To follow a task from a script, give the observer non-interactive input.
+
+```bash
+orchestra worker T1 --run RUN_ID --watch </dev/null
+```
+
+If a teammate fails, the observer continues to show T1's activity while the driver runs. When the driver pauses for a decision, finishes, or stops, the observer prints the remaining saved activity and exits. Use `orchestra status RUN_ID` to check the task outcome.
+
+An interrupted run can still show a task as running in its last snapshot. The observer reports `Driver stopped` for that task even if a teammate failed earlier. In an interactive terminal, the observer stays open and follows the run when you resume it. Press `q` to close the window. Inspect the snapshot before retrying. For an older driver, stop detection uses the locks visible in Linux `/proc/locks`.
 
 ### Read the first error in a long build log
 

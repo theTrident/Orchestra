@@ -1,14 +1,17 @@
 """One-way findings travel on the recipient's next scheduled turn."""
+import sys
 import tempfile
 import threading
 import unittest
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
+from orchestra_core.coordination import plan_notices
 from orchestra_core.demo import action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.store import Store, WorkflowError
-from orchestra_core.watch import worker_view
+from orchestra_core.watch import inspect_worker, worker_view
 from test_coordination import Model
 
 
@@ -18,6 +21,60 @@ class WorkerNotices(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.store = Store(Path(work.name) / "state")
         self.run = self.store.create("Inspect the shipment", work.name, "fixture", team_size=2)
+
+    def test_watch_follows_notice_receipts_across_tasks_and_respects_pins(self):
+        def task(tid, worker, assignment, status):
+            return dict(id=tid, worker=worker, assignment=assignment, status=status,
+                        inputs=[], instruction="Check the shipment")
+
+        def snapshots(state):
+            def send(source, recipient, text):
+                note, = plan_notices(state, source["assignment"], source, [dict(recipient=recipient, text=text)])
+                state["worker_notices"].append(note)
+                return note
+
+            old_writer = task("T1", "writer", 1, "done")
+            old_reviewer = task("T2", "reviewer", 1, "done")
+            writer = task("T3", "writer", 2, "running")
+            reviewer = task("T4", "reviewer", 2, "running")
+            state.update(phase="workers", team_size=3, workers={"writer": {}, "reviewer": {}, "editor": {}},
+                         tasks=[old_writer, old_reviewer, writer, reviewer], worker_notices=[])
+            state["goals"].append("Recheck the shipment")
+            send(old_writer, "reviewer", "Archived receipt").update(received=True, received_task="T2")
+            send(old_writer, "reviewer", "Expired finding")
+            yield state
+
+            incoming = send(writer, "reviewer", "Check row A")
+            send(writer, "editor", "Private draft")
+            yield state
+
+            # Both reviews commit between consecutive watcher polls.
+            incoming.update(received=True, received_task="T4")
+            send(reviewer, "writer", "Row A checked")
+            reviewer["status"] = "done"
+            state["tasks"].append(task("T5", "reviewer", 2, "done"))
+            send(writer, "reviewer", "Check row B").update(received=True, received_task="T5")
+            yield state
+
+            writer["status"] = "done"
+            state["phase"] = "done"
+            yield state
+
+        common = ["Notice N3  writer (T3) -> reviewer  [unread]  Check row A",
+                  "Notice N3  writer (T3) -> reviewer  [received in T4]  Check row A",
+                  "Notice N5  reviewer (T4) -> writer  [unread]  Row A checked"]
+        latest = "Notice N6  writer (T3) -> reviewer  [received in T5]  Check row B"
+        for selector, expected in (("T4", common), ("reviewer", [*common, latest])):
+            with self.subTest(selector=selector):
+                run = self.store.create("Check the shipment", self.store.root.parent, "fixture", team_size=3)
+                updates = snapshots(self.store.read(run))
+                self.store.save(next(updates))
+                output = StringIO()
+                with (self.store.lock(run), patch.object(sys, "stdin", StringIO()),
+                      patch("orchestra_core.watch.time.sleep", side_effect=lambda _: self.store.save(next(updates)))):
+                    inspect_worker(self.store, run, selector, watch=True, stream=output)
+                notices = [line for line in output.getvalue().splitlines() if line.startswith("Notice ")]
+                self.assertEqual(notices, expected)
 
     def test_notices_during_an_active_turn_wait_for_the_next_turn(self):
         reviewer_started, first_sent = threading.Event(), threading.Event()

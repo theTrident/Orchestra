@@ -166,13 +166,46 @@ class Store:
 
     @contextmanager
     def lock(self, run_id):
-        with (self.directory(run_id) / "driver.lock").open("a") as stream:
+        directory = self.directory(run_id)
+        with (directory / "driver.lock").open("a") as stream:
             try:
                 fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
                 raise WorkflowError("This run already has an active driver. Use status to see its progress.") from exc
-            # Each active turn's supervisor inherits this fd, so a driver crash cannot release its lock early.
-            yield stream
+            # Only the retry lease is passed to turn supervisors. The observer lock
+            # is released as soon as the process that publishes snapshots stops.
+            with (directory / "driver.live").open("a") as live:
+                fcntl.flock(live, fcntl.LOCK_EX)
+                try:
+                    yield stream
+                finally:
+                    (directory / "driver.live").unlink()
+
+    @staticmethod
+    def driver_active(directory):
+        """Check the publisher without taking its retry lease."""
+        try:
+            live = (directory / "driver.live").open("rb")
+        except FileNotFoundError:
+            # Older drivers hold only driver.lock. Probing it with a shared
+            # flock could make a concurrent resume fail its nonblocking lock.
+            try:
+                info = (directory / "driver.lock").stat()
+                key = f"{os.major(info.st_dev):02x}:{os.minor(info.st_dev):02x}:{info.st_ino}"
+                with open("/proc/locks", encoding="ascii") as locks:
+                    for line in locks:
+                        fields = line.split()
+                        if fields[1:4] == ["FLOCK", "ADVISORY", "WRITE"] and fields[5] == key:
+                            return True
+                    return False
+            except (FileNotFoundError, PermissionError):
+                return None
+        with live:
+            try:
+                fcntl.flock(live, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            return False
 
     def preferences(self, state, provider=None):
         # Discover legacy snapshots and other drivers' changes on every turn. Only parse changed files.
