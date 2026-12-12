@@ -112,6 +112,8 @@ class CLIBackend:
     def turn(self, role, thread, context, notify):
         schema = LEAD if role == "lead" else WORKER
         guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
+        if "earlier_goals" in context:
+            guide += "\nThe last goal is current. earlier_goals contains the original brief and relevant older goals. Ask for missing context via needs_input."
         if role == "lead" and "worker_backends" in context:
             guide += "\nThe operator chose the names and providers in worker_backends. Use those exact names when assigning work."
         guide += "\nUse workspace-relative file references in findings and handoffs. Include machine-specific paths or host details only when the operator asks for them."

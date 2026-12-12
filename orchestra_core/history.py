@@ -1,4 +1,4 @@
-"""Compact lead context and exact, read-only lookups into a run's own history."""
+"""Compact turn context and exact, read-only lookups into a run's own history."""
 import json
 from collections import defaultdict
 
@@ -12,6 +12,35 @@ HISTORY_BYTES = 32 * 1024
 
 def preview(text):
     return text if len(text) <= PREVIEW_LENGTH else text[:PREVIEW_LENGTH].rstrip() + "…"
+
+
+def decisions(state, *, compact_before=0, required=()):
+    """Keep every operator answer. Only omit redundant choices from old decisions."""
+    records = []
+    for question in state["questions"]:
+        if not question.get("answer") or question.get("kind") == "rework":
+            continue
+        row = dict(id=question["id"], question=question["text"], answer=question["answer"])
+        options = question.get("options", [])
+        if (question.get("assignment", compact_before) >= compact_before
+                or row["id"] in required or row["answer"] not in options):
+            row["options"] = options
+        records.append(row)
+    return records
+
+
+def worker_history(state, sources):
+    """Keep the original brief and the goals of the worker's task and direct inputs."""
+    goals = state["goals"]
+    current = len(goals)
+    needed = {1, *(t.get("assignment", 1) for t in sources)}
+    required = {qid for task in sources for key in ("acceptance", "verification")
+                for check in task.get(key, []) for qid in check["decisions"]}
+    history = dict(goals=goals[-2:], decisions=decisions(state, compact_before=current, required=required))
+    if current > 2:
+        history["current_assignment"] = current
+        history["earlier_goals"] = {f"A{n}": goals[n-1] for n in sorted(needed) if n < current-1}
+    return history
 
 
 def conclusions(state):

@@ -11,7 +11,7 @@ from .command_logs import recover_logs, save_output
 from .coordination import commit_jobs, delivery_input, find_task, peer_target, plan_notices, restore_recheck_inputs
 from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
-from .history import lead_history, recall
+from .history import decisions, lead_history, recall, worker_history
 from .protocol import validate_lead, validate_worker
 from .resources import resource_conflict
 from .rework import rework_reason
@@ -299,9 +299,7 @@ class Runner:
 
     def _context(self, provider):
         state = self.state
-        return dict(goals=list(state["goals"]), workspace=state["workspace"], sandbox=state["sandbox"],
-                    decisions=[dict(id=q["id"], question=q["text"], options=q.get("options", []), answer=q["answer"]) for q in state["questions"]
-                               if q.get("answer") and q.get("kind") != "rework"],
+        return dict(workspace=state["workspace"], sandbox=state["sandbox"],
                     preferences=self.store.preferences(state, provider, driver_locked=True))
 
     def _notify(self, owner, actor, provider, task_id, kind, value):
@@ -359,7 +357,7 @@ class Runner:
                                                 instruction=t["instruction"], constraints=list(t.get("constraints", [])),
                                                 checkpoint=(t.get("checkpoint") or {}).get("summary"))
                                           for t in state["tasks"] if t.get("assignment", 1) == len(state["goals"])]
-            context.update(lead_history(state))
+            context.update(lead_history(state), decisions=decisions(state))
         recalled = set()
         gave_feedback = False
         try:
@@ -420,7 +418,7 @@ class Runner:
                         commit_jobs(state, planned)
                         state["phase"] = "workers"
                     elif action == "ask":
-                        state["questions"].append(dict(id=f"Q{len(state['questions'])+1}", text=message,
+                        state["questions"].append(dict(id=f"Q{len(state['questions'])+1}", text=message, assignment=len(state["goals"]),
                                                        options=reply["options"], recommendation=reply["recommendation"], answer=None))
                         state["phase"] = "waiting"
                     elif action == "finish_incomplete":
@@ -572,6 +570,7 @@ class Runner:
                                actor=name, task=task["id"], inputs=task["inputs"])
                 provider = self._provider(name)
                 ctx = self._context(provider)
+                ctx.update(worker_history(state, [task, *(by_id[tid] for tid in task["inputs"])]))
                 if item.get("recovery_pending"):
                     ctx["recovery"] = dict(turn_id=item["id"], task_revision=revision, guidance=WORKER_RETRY_GUIDANCE)
                 assignment = len(state["goals"])

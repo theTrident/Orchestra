@@ -207,6 +207,8 @@ On each lead turn, Orchestra includes up to 32 KiB of previews from previous ass
 
 To check an older result, ask the lead to recall its original assignment ID, such as `A1`. The lead can then request a complete delivery by its task ID. If an older run lacks a saved conclusion, the lead can still find the deliveries. The saved history keeps its original IDs.
 
+Workers receive the original goal, the last two goals, and the goals of their task and direct inputs. They receive all operator questions and answers for ordinary decisions. For older decisions, Orchestra can omit the option list if the answer gives the selected option in full. Decisions required by acceptance checks retain their options.
+
 ```bash
 orchestra status RUN_ID --json
 orchestra evidence T1 A1 Q1 --run RUN_ID

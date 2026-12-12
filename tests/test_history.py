@@ -7,12 +7,32 @@ import unittest
 from orchestra_core.backend import _prompt_context
 from orchestra_core.demo import Demo, GOAL, action, result
 from orchestra_core.engine import Runner
-from orchestra_core.history import lead_history, recall
+from orchestra_core.history import decisions, lead_history, recall, worker_history
 from orchestra_core.store import Store, WorkflowError
 from orchestra_core.watch import inspection
 
 
 class History(unittest.TestCase):
+    def test_worker_keeps_relevant_goals_and_all_answers_without_old_choice_lists(self):
+        questions = [dict(id=f"Q{i}", text="Which option?", options=["A", "B"], answer="A", assignment=2)
+                     for i in range(1, 8)]
+        questions[1]["assignment"] = 8
+        questions[2]["answer"] = "Use the second option"
+        del questions[3]["assignment"]
+        questions[6]["kind"] = "rework"
+        state = dict(goals=[f"Goal {n}" for n in range(1, 9)], questions=questions)
+        sources = [dict(assignment=6, acceptance=[dict(decisions=["Q5"])]),
+                   dict(assignment=3, verification=[dict(decisions={"Q6": "A"})])]
+        before = json.dumps(state)
+        shown = worker_history(state, sources)
+        self.assertEqual(shown["current_assignment"], 8)
+        self.assertEqual(shown["goals"], ["Goal 7", "Goal 8"])
+        self.assertEqual(shown["earlier_goals"], {"A1": "Goal 1", "A3": "Goal 3", "A6": "Goal 6"})
+        self.assertEqual(shown["decisions"][0], dict(id="Q1", question="Which option?", answer="A"))
+        self.assertEqual(shown["decisions"][1:], decisions(state)[1:])
+        self.assertEqual(len(shown["decisions"]), 6)
+        self.assertEqual(json.dumps(state), before)
+
     def test_conclusion_ids_survive_missing_history_and_repeated_goals(self):
         state = dict(goals=["Count", "Count", "Check"], tasks=[], events=[
             dict(kind="followup"), dict(kind="finish", text="Twelve"), dict(kind="followup")])
