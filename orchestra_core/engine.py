@@ -16,6 +16,7 @@ from .protocol import validate_lead, validate_worker
 from .resources import resource_conflict
 from .rework import rework_reason
 from .store import StaleDraft, WorkflowError, now
+from .usage import record_usage
 
 
 MAX_AUTOMATIC_WORKER_TURNS = 3
@@ -315,6 +316,9 @@ class Runner:
                         raise WorkflowError(f"The provider returned another team member's session for {actor}")
                     owner["thread"] = value
                     self.event("thread", f"Started a session for {actor}", actor=actor, thread=value)
+            elif kind == "usage":
+                # Publish counters with the next state transition, including a failed turn.
+                record_usage(self.state, actor, provider, task_id is not None, value)
             elif kind in ("activity", "long_command") and task_id is not None:
                 if kind == "long_command":
                     heading, output = value

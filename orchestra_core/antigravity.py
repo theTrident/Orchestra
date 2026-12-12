@@ -103,6 +103,8 @@ class Antigravity(CLIBackend):
                 result = event.get("result")
                 if not isinstance(result, dict):
                     raise WorkflowError("Antigravity returned a malformed result")
+                if conversation and result.get("conversation_id") == conversation and "usage" in result:
+                    notify("tokens", result["usage"])
                 if result.get("status") != "SUCCESS":
                     raise WorkflowError(f"Antigravity turn failed ({result.get('status')}): "
                                         f"{result.get('error') or 'No further details'}")

@@ -130,8 +130,16 @@ class CLIBackend:
                                            stderr=errors, text=True, encoding="utf-8", start_new_session=True,
                                            pass_fds=() if self.driver_fd is None else (self.driver_fd,))
                 self.children.add(process)
+            measurement = dict(prompt_bytes=len(prompt.encode("utf-8")), resumed=bool(thread), tokens=None)
+
+            def observe(kind, value):
+                if kind == "tokens":
+                    measurement["tokens"] = value
+                else:
+                    notify(kind, value)
+
             try:
-                return self._read(process, prompt, thread, notify, errors)
+                return self._read(process, prompt, thread, observe, errors)
             finally:
                 if process.poll() is None:
                     signal_group(process, signal.SIGTERM)
@@ -148,6 +156,7 @@ class CLIBackend:
                 process.stdout.close()
                 with self.guard:
                     self.children.discard(process)
+                notify("usage", measurement)
 
 
 class Codex(CLIBackend):
@@ -207,6 +216,8 @@ class Codex(CLIBackend):
                 notify("activity", "File changes  " + json.dumps(item.get("changes", []), ensure_ascii=False)[:4000])
             elif kind == "turn.completed":
                 completed = True
+                if thread:
+                    notify("tokens", event.get("usage"))
             elif kind == "turn.failed":
                 error = event.get("error") or {}
                 detail = error.get("message") if isinstance(error, dict) else str(error)

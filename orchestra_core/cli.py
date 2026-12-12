@@ -9,6 +9,7 @@ from .demo import GOAL, seating_goal
 from .engine import Runner, prompt_key
 from .store import StaleDraft, Store, WorkflowError
 from .terminal import Terminal
+from .usage import usage_report, usage_text
 from .version import checkout_version
 from .watch import evidence_view, inspect_worker, inspection, question_lines, status_attention, task_logs, task_status
 
@@ -87,6 +88,9 @@ def parser():
     status = sub.add_parser("status", help="Show sessions, deliveries, and open questions")
     status.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
     status.add_argument("--json", action="store_true", help="Print the full state and event history as JSON")
+    usage = sub.add_parser("usage", help="Show recorded provider token counts and prompt sizes")
+    usage.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
+    usage.add_argument("--json", action="store_true", help="Print session and team counts as JSON")
     handoff = sub.add_parser("report", help="Print a Markdown handoff from the saved run")
     handoff.add_argument("run", nargs="?", help="Run ID (defaults to this workspace)")
     evidence = sub.add_parser("evidence", help="Read saved deliveries, assignment conclusions or questions")
@@ -423,10 +427,14 @@ def main(argv=None):
                 for state in runs:
                     print(f"{state['id']}  {progress(state)}  {state['backend']}  {state['goals'][-1]}")
             return 0
-        if args.cmd in {"resume", "status", "worker", "report", "evidence", "logs"}:
+        if args.cmd in {"resume", "status", "usage", "worker", "report", "evidence", "logs"}:
             run_id = select_run(store, args, interactive, terminal, provider)
             if run_id is None:
                 return 0
+        if args.cmd == "usage":
+            state = store.read(run_id)
+            print(json.dumps(usage_report(state), indent=2) if args.json else usage_text(state))
+            return 0
         if args.cmd == "evidence":
             print(evidence_view(store.read(run_id), args.references, args.check))
             return 0

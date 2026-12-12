@@ -68,7 +68,9 @@ def run_fake_cli(backend):
         print(json.dumps(dict(type="thread.started", thread_id=session)), flush=True)
         reply = provider_reply(ctx, actor)
         print(json.dumps(dict(type="item.completed", item=dict(type="agent_message", text=json.dumps(reply)))))
-        print(json.dumps(dict(type="turn.completed")))
+        turns = 2 if resumed else 1
+        print(json.dumps(dict(type="turn.completed", usage=dict(input_tokens=100 * turns,
+                         cached_input_tokens=50 * turns, output_tokens=10 * turns, reasoning_output_tokens=3 * turns))))
     else:
         print(json.dumps(dict(event="init", conversation_id=session)), flush=True)
         fail_once = Path(os.environ["ROUTING_LOG"]).with_name("outage")
@@ -77,7 +79,11 @@ def run_fake_cli(backend):
             print(json.dumps(dict(event="result", result=dict(status="ERROR", error="Synthetic outage"))))
             return
         reply = provider_reply(ctx, actor)
+        print(json.dumps(dict(event="step_update", step_update=dict(conversation_id=session, state="DONE",
+                              usage=dict(input_tokens=12, output_tokens=4)))))
         print(json.dumps(dict(event="result", result=dict(conversation_id=session, status="SUCCESS",
+                                                          usage=dict(input_tokens=12, output_tokens=4,
+                                                                     cache_read_tokens=10, thinking_tokens=2),
                                                           structured_output=reply))))
 
 
@@ -129,6 +135,18 @@ class WorkerBackends(unittest.TestCase):
             ["agy", "reviewer", "shared-spelling"], ["codex", "writer", "shared-spelling"],
             ["agy", "reviewer", "shared-spelling"], ["codex", "lead", "lead-session"],
         ])
+        calls = self.log.read_bytes()
+        report = json.loads(self.cli("usage", failed["id"], "--json"))
+        self.assertIn("Worker reviewer", self.cli("usage"))
+        self.assertEqual(self.log.read_bytes(), calls)
+        self.assertEqual(json.loads(self.cli("status", "--json")), state)
+        total = report["total"]
+        self.assertEqual((total["reported_turns"], total["turns"]), (6, 7))
+        self.assertEqual((total["input_tokens"], total["cached_input_tokens"]), (424, 220))
+        self.assertEqual((total["output_tokens"], total["reasoning_output_tokens"]), (48, 16))
+        self.assertGreater(total["prompt_bytes"], 0)
+        self.assertEqual({r["actor"]: r["input_tokens"] for r in report["actors"]},
+                         {"lead": 200, "writer": 200, "reviewer": 24})
 
     def test_same_provider_still_rejects_shared_session(self):
         self.start("codex")

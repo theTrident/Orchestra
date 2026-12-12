@@ -17,6 +17,7 @@ from .coordination import find_task
 from .evidence import review_issues
 from .history import recall
 from .store import WorkflowError
+from .usage import usage_text
 
 
 def task_status(state, task, *, elapsed=False):
@@ -159,7 +160,7 @@ def inspection(store, run_id, text, active, inline=None):
     if command == "/help":
         return ("Type a message to the lead while it works. /next TASK queues work. /after WORKER SOURCE adds a dependency. "
                 "/workers lists the team. /worker NAME opens its view. /status shows progress. /report shows the handoff. "
-                "/evidence T1 reads the full delivery. /logs T1 lists saved command output. "
+                "/usage shows provider counts. /evidence T1 reads the full delivery. /logs T1 lists saved command output. "
                 "/lead TEXT adds context at a decision. /remember RULE and /remember-project RULE save a preference with an answer.")
     if active and command == "/quit":
         return "Detach tmux to leave the team running. Ctrl-C interrupts the current turn."
@@ -168,9 +169,11 @@ def inspection(store, run_id, text, active, inline=None):
         if len(parts) not in (1, 2):
             raise WorkflowError("Use /logs TASK [LOG_ID], for example /logs T1.")
         return task_logs(store, run_id, *parts)
-    if command not in ("/workers", "/worker", "/status", "/report", "/evidence"):
+    if command not in ("/workers", "/worker", "/status", "/usage", "/report", "/evidence"):
         return None
     state = store.read(run_id)
+    if command == "/usage":
+        return usage_text(state)
     if command == "/evidence":
         args = arg.split()
         return evidence_view(state, [word for word in args if word != "--check"], "--check" in args)

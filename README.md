@@ -121,6 +121,8 @@ If a repair still leaves required checks unresolved, the next repair batch needs
 
 Five completed dispatch rounds without a new operator decision also pause further dispatch. A task that keeps requesting checkpoints or peer input gets its initial turn and two automatic continuations before it pauses. That task can resume one turn at a time. These limits count Orchestra dispatches and worker turns. Token use inside a provider turn depends on the provider and any native subagents.
 
+Use `orchestra usage RUN_ID` or `/usage` to inspect recorded calls, token counts and prompt sizes for each session. See [Measure provider usage](docs/user-manual.md#measure-provider-usage) for incomplete reports and JSON output.
+
 ## Workspaces and sessions
 
 ```bash
