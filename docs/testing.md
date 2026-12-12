@@ -32,6 +32,18 @@ If tmux is installed, run `python3 tests/tmux_smoke.py`. The script answers a de
 
 To measure single-worker execution, parallel commands, and cross-session collaboration, run `python3 tests/worker_benchmark.py`. The timing report includes cold Faiss runs and individual measurements. [Worker timing report](worker-timing.md)
 
+## Compare token usage
+
+Run the same card count with the lead alone, then with two and three workers.
+
+```bash
+python3 -B tests/usage_benchmark.py
+```
+
+The offline run uses scripted replies. It checks the subtotals and the final count of 105 cards. Each JSON line includes session counts, elapsed seconds, turn count, and prompt size in UTF-8 bytes. Token counts are `null` when the provider supplies no usage data. To change the order, use `--workers 3 2 0`. Zero selects the lead alone.
+
+To measure provider usage, add `--live`. This uses signed-in Codex sessions in fresh, read-only workspaces and consumes provider quota. Compare token totals only when `reported_turns` equals `turns`. The exercise measures coordination overhead for a small task. Larger tasks can have different results.
+
 ## Checks before publishing
 
 1. Stage the files you plan to publish.
