@@ -44,6 +44,18 @@ The offline run uses scripted replies. It checks the subtotals and the final cou
 
 To measure provider usage, add `--live`. This uses signed-in Codex sessions in fresh, read-only workspaces and consumes provider quota. Compare token totals only when `reported_turns` equals `turns`. The exercise measures coordination overhead for a small task. Larger tasks can have different results.
 
+### Live card count sample
+
+The December 12, 2026 run used Codex CLI 0.166.0 with `gpt-6.2-astra`, low reasoning effort and native subagents disabled. Each mode ran once, in table order. All three modes returned 105 cards. Every call supplied usage data.
+
+| Workers plus the lead | Lead calls | Worker calls | Input tokens | Cached input | Output tokens | Elapsed seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lead alone | 1 | 0 | 21,312 | 0 | 33 | 13.149 |
+| 2 workers | 3 | 2 | 110,525 | 44,288 | 779 | 62.038 |
+| 3 workers | 3 | 3 | 130,629 | 63,232 | 600 | 46.570 |
+
+Cached input is part of the input count. The lead alone used the fewest tokens for this small calculation. Each additional worker opened a separate session with its own instructions. Cache reuse and response times varied. Repeat with a representative assignment before choosing a team size for engineering work.
+
 ## Checks before publishing
 
 1. Stage the files you plan to publish.
