@@ -16,7 +16,7 @@ from .protocol import validate_lead, validate_worker
 from .resources import resource_conflict
 from .rework import rework_reason
 from .store import StaleDraft, WorkflowError, now
-from .usage import record_usage
+from .usage import interrupt_usage, record_usage
 
 
 MAX_AUTOMATIC_WORKER_TURNS = 3
@@ -181,6 +181,8 @@ class Runner:
                 if not retry:
                     raise WorkflowError("A turn was interrupted or failed. Inspect its status, then use orchestra resume --retry in its workspace.")
                 for item in dirty:
+                    if item["status"] == "running":
+                        interrupt_usage(state, item)
                     item["status"] = "ready"
                     if item is not state["lead"]:
                         item["recovery_pending"] = True

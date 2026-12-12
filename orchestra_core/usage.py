@@ -20,6 +20,14 @@ def counters(raw, provider):
     return values
 
 
+def interrupt_usage(state, item):
+    """Discard only the interrupted session's baseline before its next resume."""
+    key = "lead" if item is state["lead"] else f"worker:{item['worker']}"
+    row = state.get("usage", {}).get(key)
+    if row:
+        row.pop("last", None)
+
+
 def record_usage(state, actor, provider, worker, observation):
     """The driver owns one persistent provider session per role and name."""
     sessions = state.setdefault("usage", {})

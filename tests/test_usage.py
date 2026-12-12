@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from orchestra_core.demo import action
+from orchestra_core.engine import Runner
 from orchestra_core.store import Store
 from orchestra_core.usage import record_usage, usage_report, usage_text
 from orchestra_core.watch import inspection
@@ -58,3 +60,25 @@ class Usage(unittest.TestCase):
             self.assertEqual(inspection(store, run, "/usage", active=True), usage_text(self.state))
             self.assertEqual(store.read(run), self.state)
             self.assertNotIn("Private assignment", usage_text(self.state))
+
+    def test_retry_does_not_charge_an_interrupted_call_to_the_next_turn(self):
+        class Resumed:
+            def turn(self, role, thread, ctx, notify):
+                notify("usage", dict(prompt_bytes=60, resumed=True, tokens=dict(input_tokens=200, output_tokens=40)))
+                return action("finish", "Done")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "runs")
+            for status, expected in (("running", 100), ("error", 200)):
+                run = store.create("Resume lead", tmp, "codex")
+                self.state = store.read(run)
+                self.state["lead"].update(status=status, thread="lead-session")
+                self.codex(dict(input_tokens=100, output_tokens=10), resumed=False)
+                self.codex(dict(input_tokens=30, output_tokens=5), resumed=False, worker=True)
+                store.save(self.state)
+                final = Runner(store, backend=Resumed()).drive(run, retry=True)
+                lead, worker = usage_report(final)["actors"]
+                self.assertEqual(lead["input_tokens"], expected)
+                self.assertEqual(lead["reported_turns"], 1 if status == "running" else 2)
+                self.assertEqual(final["usage"]["worker:lead"]["last"]["input_tokens"], 30)
+                self.assertEqual(worker["input_tokens"], 30)

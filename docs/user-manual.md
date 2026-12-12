@@ -252,7 +252,7 @@ Each session shows measured calls and total recorded calls. If the counts differ
 
 Orchestra measures prompt bytes in UTF-8 before it sends the text to the CLI. Provider token counts can include tools and session history. Read cached input and reasoning as separate details. Do not add them to input and output. Provider reports can omit native subagents.
 
-For [Codex thread totals](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L108-L119), Orchestra records the difference on resume. If the baseline is missing or the counters decrease, the next report establishes a new baseline. For [Antigravity](https://antigravity.google/docs/cli/headless/), Orchestra reads the final usage report once per CLI process.
+For [Codex thread totals](https://github.com/openai/codex/blob/rust-v0.166.0/codex-rs/exec/src/event_processor_with_jsonl_output.rs#L108-L119), Orchestra records the difference on resume. If the baseline is missing or the counters decrease, the next report establishes a new baseline. When you retry a turn left in the running state, Orchestra resets only that session's baseline. For [Antigravity](https://antigravity.google/docs/cli/headless/), Orchestra reads the final usage report once per CLI process.
 
 ## Recover an interrupted run
 
