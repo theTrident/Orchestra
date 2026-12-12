@@ -29,6 +29,8 @@ CHECK = obj({"criterion": TEXT, "outcome": {"type": "string", "enum": ["pass", "
 NOTICE = obj({"recipient": TEXT, "text": TEXT})
 WORKER = obj({"outcome": {"type": "string", "enum": ["done", "needs_input", "checkpoint", "ask_peer", "use_delivery"]},
               "summary": TEXT, "evidence": array(TEXT), "peer": TEXT, "checks": array(CHECK), "notices": array(NOTICE)})
+WORKER_WITH_READS = obj({**WORKER["properties"], "references": array(TEXT),
+                         "outcome": dict(type="string", enum=[*WORKER["properties"]["outcome"]["enum"], "read_inputs"])})
 
 
 def shape(value, schema):
@@ -149,14 +151,24 @@ def validate_lead(action, state, live=False):
     return planned
 
 
-def validate_worker(reply):
+def validate_worker(reply, available=()):
     if isinstance(reply, dict):
         reply = {"checks": [], "notices": [], **reply}
+        if available:
+            reply.setdefault("references", [])
     if isinstance(reply, dict) and "peer" not in reply and reply.get("outcome") in ("done", "needs_input"):
         reply = dict(reply, peer="")
-    if (not shape(reply, WORKER) or not reply["summary"].strip()
+    if (not shape(reply, WORKER_WITH_READS if available else WORKER) or not reply["summary"].strip()
             or any(not check["observation"].strip() for check in reply["checks"])
             or bool(reply["peer"].strip()) != (reply["outcome"] in ("ask_peer", "use_delivery"))):
         raise WorkflowError("The worker returned an incomplete delivery")
+    refs = reply.get("references", [])
+    if reply["outcome"] == "read_inputs":
+        if not refs or len(refs) != len(set(refs)) or not set(refs).issubset(available):
+            raise WorkflowError("Request only distinct task IDs from available_evidence.")
+        if reply["checks"] or reply["notices"] or reply["evidence"]:
+            raise WorkflowError("An input request cannot submit checks, notices or evidence.")
+    elif refs:
+        raise WorkflowError("Use references only with read_inputs.")
     if any(not notice["recipient"].strip() or not notice["text"].strip() for notice in reply["notices"]):
         raise WorkflowError("Each notice needs a worker name and a message")

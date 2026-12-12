@@ -112,6 +112,17 @@ class Adapter(unittest.TestCase):
                 self.assertEqual((work / sibling).read_text(), "shared data")
                 self.assertEqual(claims["write"], ["."])
 
+    def test_only_offered_evidence_enables_the_input_request_schema(self):
+        data = dict(workspace=str(self.root), available_evidence={"T1": 2})
+        self.backend.turn("worker", None, data, lambda *_: None)
+        self.call("thread-fixture")
+        first, second = [json.loads(line) for line in self.trace.read_text().splitlines()]
+        self.assertIn("read_inputs", first[1])
+        self.assertIn("references", first[2]["required"])
+        self.assertIn("read_inputs", first[2]["properties"]["outcome"]["enum"])
+        self.assertNotIn("references", second[2]["required"])
+        self.assertNotIn("read_inputs", second[2]["properties"]["outcome"]["enum"])
+
     def test_nonzero_provider_error_is_visible(self):
         with patch.dict(os.environ, ORCHESTRA_TEST_STUB="exit"), self.assertRaisesRegex(WorkflowError,"provider unavailable"):
             self.call()

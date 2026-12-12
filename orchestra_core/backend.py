@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from .history import prompt_history
-from .protocol import LEAD, WORKER
+from .protocol import LEAD, WORKER, WORKER_WITH_READS
 from .store import WorkflowError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -114,6 +114,12 @@ class CLIBackend:
         guide = LEAD_SKILL.read_text(encoding="utf-8") + "\n" + LEAD_FORMAT if role == "lead" else WORKER_ROLE
         if "earlier_goals" in context:
             guide += "\nThe last goal is current. earlier_goals contains the original brief and relevant older goals. Ask for missing context via needs_input."
+        if "available_evidence" in context:
+            schema = WORKER_WITH_READS
+            guide += ("\navailable_evidence lists input IDs and counts of omitted evidence strings. Before acting on those "
+                      "details, request all needed IDs together with outcome=read_inputs, references=[\"T1\"], "
+                      "a short summary, empty peer, and empty evidence, checks and notices. The next turn contains "
+                      "the requested evidence. For other outcomes use references=[].")
         if role == "lead" and "worker_backends" in context:
             guide += "\nThe operator chose the names and providers in worker_backends. Use those exact names when assigning work."
         guide += "\nUse workspace-relative file references in findings and handoffs. Include machine-specific paths or host details only when the operator asks for them."

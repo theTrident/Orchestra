@@ -134,7 +134,7 @@ All sessions share the directory you specify with `--workspace`. The default is 
 
 Orchestra identifies the workspace as `.` in prompts to both providers. File resources in assignments and recalled tasks use paths relative to that directory. Task text and previously recorded evidence are passed through as written. The CLI runs in the actual workspace and can see its path through its own environment or tools.
 
-Each run has one lead session. Orchestra identifies a Codex session by its thread ID and an Antigravity session by its conversation ID. Teams with automatic sizing can run up to four workers concurrently. A job can declare a dependency in the first dispatch or request one during execution. The dependent worker receives the full delivery. If a check needs to run again, the earlier delivery stays in the run history.
+Each run has one lead session. Orchestra identifies a Codex session by its thread ID and an Antigravity session by its conversation ID. Teams with automatic sizing can run up to four workers concurrently. A job can declare a dependency in the first dispatch or request one during execution. If a check needs to run again, the earlier delivery stays in the run history.
 
 | What the worker needs | How to communicate |
 | --- | --- |
@@ -152,7 +152,7 @@ For verifiable work, the lead can name required checks and the files or operator
 
 For a build-and-test handoff, ask one worker to edit the files and another to verify the delivered version. In the same dispatch, the lead declares the output checks on the writer's job. The verifier's job depends on the writer and lists the writer in `verify_outputs_of`. Orchestra records the file digests and decisions at delivery. It checks that the verifier examined that version. On a recheck, explicit reads and an empty write list let other workers read the same files concurrently.
 
-On subsequent assignments, the lead receives up to 32 KiB of previews from recent assignments. The lead can request older records by ID. Workers receive complete deliveries for their declared inputs. You can inspect the saved records from the shell.
+On subsequent assignments, the lead receives up to 32 KiB of previews from recent assignments. The lead can request older records by ID. Workers can request large evidence arrays from their assigned inputs. Workers with acceptance checks receive the full evidence immediately. You can inspect the saved records from the shell.
 
 ```bash
 orchestra evidence T1 A1 Q1

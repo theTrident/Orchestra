@@ -191,6 +191,10 @@ Saved logs can contain source code, paths, or credentials printed by a command. 
 
 A dependency passes the saved delivery. The reviewer reads the files in the shared workspace. To verify the delivered version, name the files in the acceptance criterion and assign the reviewer as output verifier.
 
+If a completed input has more than 16 KiB of evidence in UTF-8 JSON, an ordinary worker receives the summary and evidence count first. The worker can request full evidence for selected input IDs together with `read_inputs`. This uses another worker turn and counts toward the automatic turn limit. The original delivery stays available through `orchestra evidence`.
+
+Tasks with acceptance checks, rechecks, peer replies and the turn after a `use_delivery` request receive full inputs immediately.
+
 For `ask_peer`, Orchestra uses the colleague's latest active or completed task, even from an earlier assignment. If the colleague has only cancelled tasks, Orchestra returns the question and available evidence to the lead.
 
 A notice does not start a turn. It can remain unread if the recipient has finished. Use the worker name to see unread notices before the worker gets a task in the current assignment. Opening the view keeps these notices unread.

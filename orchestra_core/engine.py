@@ -11,7 +11,7 @@ from .command_logs import recover_logs, save_output
 from .coordination import commit_jobs, delivery_input, find_task, peer_target, plan_notices, restore_recheck_inputs
 from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
-from .history import decisions, lead_history, recall, worker_history
+from .history import decisions, defer_evidence, lead_history, recall, worker_history
 from .protocol import validate_lead, validate_worker
 from .resources import resource_conflict
 from .rework import rework_reason
@@ -596,6 +596,8 @@ class Runner:
                                    for tid in task["inputs"] if by_id[tid]["status"] == "done"],
                            peer_replies=[dict(id=m["id"], worker=m["worker"], question=m["question"], result=m["result"])
                                          for m in state.get("peer_requests", []) if m["requester"] == task["id"] and m["status"] == "done"])
+                available = ()
+                requested = ()
                 if peer:
                     ctx["peer_request"] = dict(id=item["id"], requester=item["source"], question=item["question"],
                                                evidence=item["evidence"], own_delivery=task.get("result"))
@@ -606,12 +608,18 @@ class Runner:
                         dict(worker=m["worker"], question=m["question"], previous_task=m["target_task"],
                              current_task=current_source(m["target_task"], newer))
                         for m in state.get("peer_requests", []) if m["requester"] == previous and m["status"] == "done"])
+                elif not assigned and (ctx["checkpoint"] or {}).get("outcome") != "use_delivery":
+                    request = task.get("input_request", {})
+                    if request.get("revision") == revision:
+                        requested = request["ids"]
+                    available = defer_evidence(ctx, requested)
             before = snapshot(criteria, state) if criteria else None
             reply = self.backends[provider].turn("worker", actor["thread"], ctx,
                                                  lambda k, v: self._notify(actor, name, provider, task["id"], k, v))
-            validate_worker(reply)
+            validate_worker(reply, available)
             # Notices go only to their recipients, including when others consume this delivery.
             reply = dict(reply)
+            references = reply.pop("references", [])
             outgoing = reply.pop("notices", [])
             records = []
             output_snapshot = None
@@ -629,8 +637,16 @@ class Runner:
                         self.event("recheck", f"{name} will answer {item['id']} using the revised task",
                                    actor=name, task=task["id"], **exchange)
                     else:
-                        task.update(status="ready", checkpoint=reply)
+                        task["status"] = "ready"
+                        if reply["outcome"] != "read_inputs":
+                            task["checkpoint"] = reply
                         self.event("recheck", f"{name} will verify its work with the updated constraints", actor=name, task=task["id"])
+                    return
+                if reply["outcome"] == "read_inputs":
+                    # A lookup consumes a turn but does not acknowledge notices or a retry.
+                    task.update(status="ready", input_request=dict(revision=revision, ids=[*requested, *references]))
+                    self.event("read_inputs", f"{name} requested evidence from " + ", ".join(references),
+                               actor=name, task=task["id"], references=references)
                     return
                 notices = plan_notices(state, assignment, task, outgoing)
 
@@ -692,6 +708,7 @@ class Runner:
                         task["verification"] = records
                     if output_snapshot is not None:
                         task["output_snapshot"] = output_snapshot
+                    task.pop("input_request", None)
                     task.update(status="done", result=reply, error=None)
                     accept_turn("delivered", f"{task['id']} <- {name}: {reply['summary']}", actor=name, task=task["id"])
         except _DriverFailure:

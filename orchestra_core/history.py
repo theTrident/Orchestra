@@ -8,6 +8,7 @@ from .store import WorkflowError
 # Keep older records identifiable without repeatedly copying full deliveries.
 PREVIEW_LENGTH = 320
 HISTORY_BYTES = 32 * 1024
+INPUT_EVIDENCE_BYTES = 16 * 1024
 
 
 def preview(text):
@@ -41,6 +42,23 @@ def worker_history(state, sources):
         history["current_assignment"] = current
         history["earlier_goals"] = {f"A{n}": goals[n-1] for n in sorted(needed) if n < current-1}
     return history
+
+
+def defer_evidence(context, requested):
+    """Omit only large evidence arrays from the worker's private input copies."""
+    available = {}
+    for entry in context["inputs"]:
+        delivery = entry["result"]
+        if entry["id"] in requested or delivery.get("outcome") != "done":
+            continue
+        evidence = delivery.get("evidence", [])
+        if len(json.dumps(evidence, ensure_ascii=False).encode("utf-8")) <= INPUT_EVIDENCE_BYTES:
+            continue
+        available[entry["id"]] = len(evidence)
+        entry["result"] = {key: value for key, value in delivery.items() if key != "evidence"}
+    if available:
+        context["available_evidence"] = available
+    return tuple(available)
 
 
 def conclusions(state):
