@@ -65,19 +65,20 @@ def question_lines(question, *, prefix=""):
         yield "Recommendation   " + plain(question["recommendation"])
 
 
-def _notices(state, task, *, by_name=False):
+def _notices(state, task, *, pinned, initial=False):
     notices = state.get("worker_notices", [])
     if not notices:
         return
     name = task["worker"]
-    latest = find_task(state, "@" + name, current=True)
+    # Unread notices belong to the worker's current assignment, even before its first task.
+    show_pending = not pinned or find_task(state, "@" + name, current=True) is task
     for notice in notices:
-        pending = (not notice["received"] and latest is task and notice["recipient"] == name
-                   and notice["assignment"] == task.get("assignment", 1))
-        if by_name:
-            involved = notice["sender"] == name or (notice["received"] and notice["recipient"] == name)
-        else:
+        pending = (show_pending and not notice["received"] and notice["recipient"] == name
+                   and notice["assignment"] == len(state["goals"]))
+        if pinned or initial:
             involved = task["id"] in (notice["source_task"], notice.get("received_task"))
+        else:
+            involved = notice["sender"] == name or (notice["received"] and notice["recipient"] == name)
         if pending or involved:
             yield notice
 
@@ -127,7 +128,7 @@ def worker_view(state, selector="", *, checkpoints=False):
             if msg.get("result"):
                 lines.append("  Reply  " + msg["result"]["summary"])
                 lines.extend("    " + value for value in msg["result"]["evidence"])
-    lines.extend(_notice_line(n) for n in _notices(state, t))
+    lines.extend(_notice_line(n) for n in _notices(state, t, pinned=t["id"] == selector, initial=True))
     if t.get("error"):
         lines.append("Error  " + t["error"])
     return "\n".join(lines)
@@ -214,13 +215,16 @@ def event_line(event):
 def open_worker(store, state, selector, inline=None):
     target = worker_target(state, selector)
     name = target["worker"]
+    pinned = target["id"] == selector
+    follow = selector if pinned else "@" + name
     pane = os.environ.get("TMUX_PANE")
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     if not (interactive and pane and os.environ.get("TMUX") and shutil.which("tmux")):
         if interactive and inline is not None:
-            inline(store, state["id"], selector)
+            inline(store, state["id"], follow)
             return ""
-        return worker_view(state, selector) + f"\nLive view in another terminal: orchestra worker {selector} --run {state['id']} --watch"
+        command = f"orchestra worker {follow} --run {state['id']} --watch"
+        return worker_view(state, selector) + f"\nLive view in another terminal: {command}"
 
     def tmux(*args):
         try:
@@ -232,7 +236,6 @@ def open_worker(store, state, selector, inline=None):
         return result.stdout.strip()
 
     session = tmux("display-message", "-p", "-t", pane, "#{session_id}")
-    pinned = target["id"] == selector
     marker = f"{state['id']}/{name}" + (f"/{selector}" if pinned else "")
     window_format = "#{window_id} #{?@orchestra_worker,#{@orchestra_worker},#{@codex_work_worker}}"
     for row in tmux("list-windows", "-t", session, "-F", window_format).splitlines():
@@ -245,7 +248,7 @@ def open_worker(store, state, selector, inline=None):
     run_root = store.directory(state["id"]).parent
     window = tmux("new-window", "-d", "-P", "-F", "#{window_id}", "-t", session + ":", "-n", "worker-" + (selector if pinned else name),
                   "-c", state["workspace"], "env", "ORCHESTRA_HOME=" + str(run_root), sys.executable, "-B",
-                  launcher, "worker", selector, "--run", state["id"], "--watch")
+                  launcher, "worker", follow, "--run", state["id"], "--watch")
     tmux("set-option", "-w", "-t", window, "@orchestra_worker", marker)
     tmux("select-window", "-t", session + ":" + window)
     return f"Opened the live view for {selector}."
@@ -298,13 +301,30 @@ def _recent_trace(stream, task_id):
 
 
 def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=None):
+    snapshot = store.directory(run_id) / "state.json"
+
+    def snapshot_stamp():
+        stat = snapshot.stat()
+        return stat.st_ino, stat.st_mtime_ns
+
+    # Sample before reading so a concurrent replacement is visible on the next poll.
+    stamp = snapshot_stamp() if watch else None
     state = store.read(run_id)
     target = worker_target(state, selector)
     name = target["worker"]
     pinned = target["id"] == selector
+    if not pinned:
+        # A later task ID can have the same spelling as this worker's name.
+        selector = "@" + name
 
     def show(text):
         print(plain(text), file=stream, flush=True)
+
+    def related_requests():
+        requests = state.get("peer_requests", ())
+        if pinned:
+            return {m["id"] for m in requests if selector in (m["requester"], m.get("target_task"))}
+        return {m["id"] for m in requests if name in (m["source"], m["worker"])}
 
     def matches(event):
         affected = event.get("affected", ())
@@ -318,13 +338,7 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
         request = event.get("request")
         if event["kind"] == "error" and not request:
             request = event.get("task")  # Older peer failures only recorded the request ID here.
-        if request:
-            for msg in state.get("peer_requests", []):
-                if msg["id"] == request:
-                    if pinned:
-                        return selector in (msg["requester"], msg.get("target_task"))
-                    return name in (msg["source"], msg["worker"])
-        return False
+        return request in related
 
     scope = f"Task {selector}" if pinned else "All tasks"
     show(f"Worker {name}  |  {scope}  |  Run {run_id}")
@@ -332,6 +346,7 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
         show("Live view. Press q to close." if sys.stdin.isatty() else "Live view.")
     show(worker_view(state, selector))
     history_kinds = ("thread", "subagent", "permission", "peer_work", "recheck", "error")
+    related = related_requests()
     recent = []
     for event in reversed(state["events"]):
         if event["kind"] in history_kinds and matches(event):
@@ -342,8 +357,9 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
         show(event_line(event))
     path = store.trace_path(run_id, name)
     position, seen = 0, len(state["events"])
-    snapshot = store.directory(run_id) / "state.json"
-    stamp = None
+
+    def parked():
+        return state["phase"] == "waiting" or (state["phase"] == "done" and not state.get("queued_tasks"))
 
     def wait_reason(task):
         status = task_status(state, task)
@@ -377,55 +393,68 @@ def inspect_worker(store, run_id, selector, watch=False, *, stop=None, stream=No
         return
     # The opening snapshot describes one task. A name watch follows subsequent
     # notice changes across tasks without replaying that worker's older notices.
-    notice_states = {n["id"]: n["received"] for n in _notices(state, target, by_name=not pinned)}
+    notice_states = {n["id"]: n["received"] for n in _notices(state, target, pinned=pinned)}
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+
+    def should_warn():
+        return state["phase"] in ("lead", "workers") and (
+            (fd is None and not state.get("error")) or any(
+                turn["status"] == "running" and
+                (turn.get("target_task", turn["id"]) == selector if pinned else turn["worker"] == name)
+                for turn in (*state["tasks"], *state.get("peer_requests", []))
+            )
+        )
+
     settings = termios.tcgetattr(fd) if fd is not None else None
     if settings:
         tty.setcbreak(fd, termios.TCSANOW)
     try:
         closing = False
-        warn_if_stopped = True
+        warn_if_stopped = should_warn()
         stop_reported = False
         while not closing and (stop is None or not stop.is_set()):
             if fd is not None:
                 if select.select([fd], [], [], 0.3)[0] and os.read(fd, 1) in (b"", b"q", b"Q", b"\x04"):
                     return
-            parked = state["phase"] == "waiting" or (state["phase"] == "done" and not state.get("queued_tasks"))
+            was_parked = parked()
             active = None
-            if not parked and (fd is None or (warn_if_stopped and not stop_reported)):
+            if not was_parked and (fd is None or (warn_if_stopped and not stop_reported)):
                 # Check the driver before reading its final snapshot so normal completion stays quiet.
                 active = store.driver_active(snapshot.parent)
             if fd is None:
-                closing = parked or active is False or (active is None and bool(state.get("error")))
+                closing = was_parked or active is False or (active is None and bool(state.get("error")))
                 if not closing:
                     time.sleep(0.3)
-            stat = snapshot.stat()
-            current = (stat.st_ino, stat.st_mtime_ns)
+            current = snapshot_stamp()
             changed = current != stamp
             if changed:
                 state = store.read(run_id)
                 stamp = current
+                related = related_requests()
+                if was_parked and fd is None:
+                    # Another terminal may have answered or started a follow-up.
+                    closing = parked()
+                if active is False:
+                    # A resumed driver may have published this snapshot after the first probe.
+                    active = store.driver_active(snapshot.parent)
+                    if active:
+                        closing = False
+                    elif snapshot_stamp() != stamp:
+                        # The retry already finished. Read its final delivery before closing.
+                        closing = False
+                        continue
                 if stop_reported and any(event["kind"] == "retry" for event in state["events"][seen:]):
                     # A retry can start and stop between two polls.
                     stop_reported = False
-                warn_if_stopped = state["phase"] in ("lead", "workers") and (
-                    (fd is None and not state.get("error")) or any(
-                        turn["status"] == "running" and
-                        (turn.get("target_task", turn["id"]) == selector if pinned else turn["worker"] == name)
-                        for turn in (*state["tasks"], *state.get("peer_requests", []))
-                    )
-                )
+                warn_if_stopped = should_warn()
             # The driver appends activity before it publishes a delivery. Drain
             # after observing the snapshot, including on the final poll.
             traces()
             report_stop = active is False and warn_if_stopped and not stop_reported
-            if report_stop and changed and fd is not None:
-                # A resumed driver may have published this snapshot after the first probe.
-                report_stop = store.driver_active(snapshot.parent) is False
             if not changed and not report_stop:
                 continue
             target = worker_target(state, selector)
-            for notice in _notices(state, target, by_name=not pinned):
+            for notice in _notices(state, target, pinned=pinned):
                 if notice_states.get(notice["id"]) != notice["received"]:
                     show(_notice_line(notice))
                     notice_states[notice["id"]] = notice["received"]

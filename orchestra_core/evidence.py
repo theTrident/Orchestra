@@ -125,7 +125,7 @@ def record_checks(criteria, reply, before, after, workspace):
 
 
 def replacements(tasks):
-    return {t["supersedes"]: t["id"] for t in tasks if t.get("supersedes")}
+    return {t["supersedes"]: t["id"] for t in tasks if t.get("supersedes") and t["status"] != "cancelled"}
 
 
 def current_source(tid, newer):
@@ -195,7 +195,7 @@ def _propagate(issues, causes, downstream, verification_users, routed):
             pending.append((consumer, origin, inherited))
 
 
-def review_issues(state, task_ids=None):
+def review_issues(state, task_ids=None, *, live=False):
     """Identify affected current deliveries. Unrelated historical checks stay cold."""
     tasks = {t["id"]: t for t in state["tasks"]}
     newest = replacements(tasks.values())
@@ -249,6 +249,9 @@ def review_issues(state, task_ids=None):
                 owner = tasks.get(owner_id)
                 if not owner or check not in owner.get("acceptance", []):
                     errors = [f"{label}: {owner_id} has no matching acceptance scope."]
+                elif live and owner["status"] in ("ready", "running", "waiting_peer") and not owner.get("supersedes"):
+                    # An adjustment during the first verification is not a repair attempt.
+                    continue
                 elif owner["status"] != "done":
                     errors = [f"{label}: waiting for {owner_id} to verify the output."]
                 else:

@@ -109,6 +109,8 @@ orchestra start --backend codex --solo --sandbox read-only \
 
 Choose one of `--workers N`, a named roster, or `--solo`. Use Codex for strict solo execution. For independent test commands, one worker can run them concurrently. Assign a second worker when the work needs a separate judgment, a different provider, or an independent verification. [Worker timing and measurement scope](worker-timing.md)
 
+For `resume`, `answer`, and `followup`, omit `--solo` and `--workers N` to use the saved team. If either option conflicts with the saved team size, Orchestra stops before it starts a provider.
+
 ## Operate a running team
 
 Start a new run to create a new team. Use `orchestra resume` to return to an existing team and its saved provider sessions. Record the run ID from the driver terminal. In the commands below, `RUN_ID` means that printed ID. Replace sample worker names and task IDs with the ones shown by `orchestra status RUN_ID`.
@@ -127,6 +129,8 @@ Start a new run to create a new team. Use `orchestra resume` to return to an exi
 
 At an ordinary decision prompt, enter the option number or a text answer. At the conclusion prompt, type another assignment to reuse the team. At either prompt, `/quit` leaves the saved run. To leave active work running inside tmux, detach from tmux.
 
+If another terminal advances the run, Orchestra rejects `/lead`, `/after`, and `/next` from the old prompt. Check the current question or conclusion before you send the command again.
+
 ### Open another terminal
 
 Use the same state directory in both terminals. With an explicit run ID, the observer can start in another working directory.
@@ -137,6 +141,8 @@ orchestra worker reviewer --run RUN_ID --watch
 ```
 
 Watching `reviewer` opens its latest task and follows notices the reviewer sends or receives across subsequent tasks. Each delivery includes its task ID, for example `Delivery T2`. Use `orchestra worker T2 --run RUN_ID --watch` to follow a single task.
+
+If a worker and a task share the name `T2`, use `@T2` for the worker and `T2` for the task. A view that follows a worker stays with that worker when a new task gets the same ID.
 
 Both `/status` and `orchestra status RUN_ID` show **Needs attention** when the saved run calls for operator action. Answer the displayed question ID or inspect the failed task. If a peer request such as `P1` failed, the entry points to its worker task, such as `/worker T1`. From a shell, use `orchestra worker T1 --run RUN_ID`.
 
@@ -185,7 +191,11 @@ Saved logs can contain source code, paths, or credentials printed by a command. 
 
 A dependency passes the saved delivery. The reviewer reads the files in the shared workspace. To verify the delivered version, name the files in the acceptance criterion and assign the reviewer as output verifier.
 
-A notice does not start a turn. It can remain unread if the recipient has finished. If a recipient's turn fails before Orchestra saves its result, retry can deliver the same notice ID again. Use a formal dependency and an acceptance criterion for information that must affect sign-off.
+For `ask_peer`, Orchestra uses the colleague's latest active or completed task, even from an earlier assignment. If the colleague has only cancelled tasks, Orchestra returns the question and available evidence to the lead.
+
+A notice does not start a turn. It can remain unread if the recipient has finished. Use the worker name to see unread notices before the worker gets a task in the current assignment. Opening the view keeps these notices unread.
+
+If a recipient's turn fails before Orchestra saves its result, retry can deliver the same notice ID again. Use a formal dependency and an acceptance criterion for information that must affect sign-off.
 
 For concurrent jobs, ask the lead to declare read and write access to each relevant file, directory, or shared device such as `@test-device`. The scheduler lets readers run together. It orders conflicting access within the run. These declarations guide scheduling. Filesystem access is governed by the provider sandbox and operating system. Other runs and external editors can still change files. [Resource declarations](../orchestra_core/resources.py)
 
@@ -220,7 +230,9 @@ Use `--interactive` to stay at the driver prompt for decisions and follow-ups. S
 
 At an ordinary question, `/remember RULE` uses the rule as the answer and saves it for this workspace and the lead's provider. `/remember-project RULE` makes the preference available to every provider in the same workspace. In batch mode, use `--remember 'RULE'` or `--remember-project 'RULE'` on `orchestra answer` to save a rule separately from the answer. Ordinary answers can reach other providers participating in the current run. Keep credentials out of questions, answers, and preferences.
 
-Orchestra can pause repeated work and present a rework decision. Read the proposed jobs and the outstanding checks. Choose **1** to stop and keep the deliveries, or **2** to allow the proposed work once. Status and evidence inspection do not consume a model turn. Provider usage during an approved turn depends on the provider and any native subagents.
+Orchestra can pause repeated work and present a rework decision. Read the proposed jobs and the outstanding checks. Choose **1** to stop and keep the deliveries, or **2** to allow the proposed work once. If another terminal already answered, check the new question before choosing again.
+
+Status and evidence inspection do not consume a model turn. Provider usage during an approved turn depends on the provider and any native subagents.
 
 ## Recover an interrupted run
 

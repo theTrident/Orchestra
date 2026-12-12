@@ -22,6 +22,57 @@ class WorkerNotices(unittest.TestCase):
         self.store = Store(Path(work.name) / "state")
         self.run = self.store.create("Inspect the shipment", work.name, "fixture", team_size=2)
 
+    def watch(self, selector, snapshots):
+        state = next(snapshots)
+        self.store.save(state)
+        output = StringIO()
+        with (self.store.lock(state["id"]), patch.object(sys, "stdin", StringIO()),
+              patch("orchestra_core.watch.time.sleep", side_effect=lambda _: self.store.save(next(snapshots)))):
+            inspect_worker(self.store, state["id"], selector, watch=True, stream=output)
+        return output.getvalue().splitlines()
+
+    def test_name_watch_stays_on_the_worker_when_its_name_becomes_a_task_id(self):
+        def snapshots():
+            state = self.store.read(self.run)
+            state.update(phase="workers", workers={"T3": {}, "reviewer": {}, "editor": {}}, team_size=3)
+            state["tasks"] = [dict(id="T1", worker="T3", status="done", inputs=[], instruction="Check")]
+            yield state
+            sender = dict(id="T3", worker="reviewer", status="done", inputs=[], instruction="Review")
+            editor = dict(id="T2", worker="editor", status="done", inputs=[], instruction="Edit")
+            state["tasks"].extend([editor, sender])
+            state["worker_notices"] = plan_notices(state, 1, sender, [dict(recipient="editor", text="Editor only")])
+            state["phase"] = "done"
+            yield state
+
+        lines = self.watch("T3", snapshots())
+        self.assertFalse(any("Editor only" in line for line in lines))
+        self.assertIn("Editor only", worker_view(self.store.read(self.run), "T3"))
+
+    def test_idle_worker_sees_current_unread_notices_without_attaching_them_to_an_old_task(self):
+        def snapshots():
+            state = self.store.read(self.run)
+            state["goals"].append("Check the next shipment")
+            writer = dict(id="T3", worker="writer", assignment=2, status="running", inputs=[], instruction="Ship")
+            state.update(phase="workers", workers={"writer": {}, "reviewer": {}}, tasks=[
+                dict(writer, id="T1", assignment=1, status="done"),
+                dict(id="T2", worker="reviewer", assignment=1, status="done", inputs=[], instruction="Review"),
+                writer])
+            yield state
+            state["worker_notices"] = plan_notices(state, 2, writer, [dict(recipient="reviewer", text="Check row C")])
+            writer["status"] = "done"
+            state["phase"] = "done"
+            yield state
+
+        lines = self.watch("reviewer", snapshots())
+        note = "Notice N1  writer (T3) -> reviewer  [unread]  Check row C"
+        self.assertEqual(lines.count(note), 1)
+        saved = self.store.read(self.run)
+        self.assertIn(note, worker_view(saved, "reviewer"))
+        self.assertNotIn(note, worker_view(saved, "T2"))
+        self.assertFalse(saved["worker_notices"][0]["received"])
+        saved["goals"].append("Third shipment")
+        self.assertNotIn(note, worker_view(saved, "reviewer"))
+
     def test_watch_follows_notice_receipts_across_tasks_and_respects_pins(self):
         def task(tid, worker, assignment, status):
             return dict(id=tid, worker=worker, assignment=assignment, status=status,
@@ -67,13 +118,8 @@ class WorkerNotices(unittest.TestCase):
         for selector, expected in (("T4", common), ("reviewer", [*common, latest])):
             with self.subTest(selector=selector):
                 run = self.store.create("Check the shipment", self.store.root.parent, "fixture", team_size=3)
-                updates = snapshots(self.store.read(run))
-                self.store.save(next(updates))
-                output = StringIO()
-                with (self.store.lock(run), patch.object(sys, "stdin", StringIO()),
-                      patch("orchestra_core.watch.time.sleep", side_effect=lambda _: self.store.save(next(updates)))):
-                    inspect_worker(self.store, run, selector, watch=True, stream=output)
-                notices = [line for line in output.getvalue().splitlines() if line.startswith("Notice ")]
+                lines = self.watch(selector, snapshots(self.store.read(run)))
+                notices = [line for line in lines if line.startswith("Notice ")]
                 self.assertEqual(notices, expected)
 
     def test_notices_during_an_active_turn_wait_for_the_next_turn(self):

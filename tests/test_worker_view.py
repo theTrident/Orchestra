@@ -22,6 +22,79 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class WorkerViews(unittest.TestCase):
+    def test_pipe_follows_work_started_as_the_observer_opens(self):
+        for phase in ("waiting", "done"):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as folder:
+                store = Store(Path(folder) / "state")
+                run = store.create("Check totals", folder, "demo")
+                state = store.read(run)
+                task = dict(id="T1", worker="audit", status="done", inputs=[], instruction="Count")
+                state.update(phase=phase, workers={"audit": {}}, tasks=[task])
+                store.save(state)
+
+                def start_on_open(run_id):
+                    initial = read(run_id)
+                    if initial["phase"] == phase and len(initial["tasks"]) == 1:
+                        state["tasks"].append(dict(task, id="T2", status="running"))
+                        state["phase"] = "workers"
+                        store.save(state)
+                    return initial
+
+                def finish(_delay):
+                    state["tasks"][1].update(status="done", result=dict(summary="Confirmed", evidence=[]))
+                    state["events"].append(dict(kind="delivered", actor="audit", task="T2"))
+                    state["phase"] = "done"
+                    store.save(state)
+
+                output = StringIO()
+                read = store.read
+                with (store.lock(run), patch.object(sys, "stdin", StringIO()),
+                      patch.object(store, "read", side_effect=start_on_open),
+                      patch("orchestra_core.watch.time.sleep", side_effect=finish)):
+                    inspect_worker(store, run, "audit", watch=True, stream=output)
+                self.assertEqual(output.getvalue().count("Delivery T2  Confirmed"), 1)
+
+    def test_pipe_follows_a_retry_started_between_the_lock_check_and_snapshot(self):
+        for finish_before_probe in (False, True):
+            with self.subTest(finish_before_probe=finish_before_probe):
+                self._check_pipe_retry(finish_before_probe)
+
+    def _check_pipe_retry(self, finish_before_probe):
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as driver:
+            store = Store(Path(folder) / "state")
+            run = store.create("Compile", folder, "demo")
+            state = store.read(run)
+            task = dict(id="T1", worker="build", status="running", inputs=[], instruction="Compile")
+            state.update(phase="workers", workers={"build": {}}, tasks=[task])
+            with store.lock(run):
+                store.save(state)
+            probe = store.driver_active
+
+            def restart(directory):
+                if finish_before_probe and state["events"] and task["status"] == "running":
+                    finish(0)
+                active = probe(directory)
+                if not state["events"]:
+                    driver.enter_context(store.lock(run))
+                    state["events"].append(dict(at=state["created"], kind="retry", text="Retrying"))
+                    store.save(state)
+                return active
+
+            def finish(_delay):
+                self.assertEqual(task["status"], "running")
+                task.update(status="done", result=dict(summary="Compiled", evidence=[]))
+                state["phase"] = "done"
+                state["events"].append(dict(at=state["created"], kind="delivered", actor="build", task="T1"))
+                store.save(state)
+                driver.close()
+
+            output = StringIO()
+            with (patch.object(sys, "stdin", StringIO()), patch.object(store, "driver_active", side_effect=restart),
+                  patch("orchestra_core.watch.time.sleep", side_effect=finish)):
+                inspect_worker(store, run, "T1", watch=True, stream=output)
+            self.assertNotIn("Driver stopped.", output.getvalue())
+            self.assertEqual(output.getvalue().count("Delivery  Compiled"), 1)
+
     def test_pipe_keeps_following_after_a_sibling_failure(self):
         with tempfile.TemporaryDirectory() as folder, ExitStack() as driver:
             store = Store(Path(folder) / "state")
@@ -64,9 +137,11 @@ class WorkerViews(unittest.TestCase):
             with store.lock(run):
                 store.save(state)
             for selector in ("T1", "build", "T2", "review", "T3", "test", "T4", "T5"):
-                with self.subTest(selector=selector), patch.object(sys, "stdin", StringIO()):
+                with (self.subTest(selector=selector), patch.object(sys, "stdin", StringIO()),
+                      patch.object(store, "read", wraps=store.read) as read):
                     output = StringIO()
                     inspect_worker(store, run, selector, watch=True, stream=output)
+                    read.assert_called_once_with(run)
                     expected = 1 if selector in ("T1", "build", "T2", "review") else 0
                     self.assertEqual(output.getvalue().count("Driver stopped."), expected)
 
@@ -138,6 +213,36 @@ class WorkerViews(unittest.TestCase):
                         inspect_worker(store, run, selector, stream=output)
                         rows = [line for line in output.getvalue().splitlines() if line.startswith(state["created"][11:19])]
                         self.assertEqual(rows, expected)
+
+    def test_sparse_peer_history_does_not_rescan_requests_for_each_event(self):
+        class Requests(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Store(Path(folder) / "state")
+            run = store.create("Audit counts", folder, "demo")
+            state = store.read(run)
+            state["tasks"] = [dict(id="T1", worker="audit", status="done", inputs=[], instruction="Audit")]
+            requests = state["peer_requests"] = Requests()
+            for i in range(1, 101):
+                source = "audit" if i == 1 else "review"
+                requests.append(dict(id=f"P{i}", source=source, requester=f"T{i}", worker="build",
+                                     target_task="T101", question="Confirm the count"))
+                state["events"].append(dict(kind="peer_work", actor="build", task="T101", request=f"P{i}",
+                                            text=f"Answering P{i}", at=state["created"]))
+            with patch.object(store, "read", return_value=state):
+                for selector in ("T1", "audit"):
+                    with self.subTest(selector=selector):
+                        requests.scans = 0
+                        output = StringIO()
+                        inspect_worker(store, run, selector, stream=output)
+                        self.assertEqual(output.getvalue().count("Answering"), 1)
+                        self.assertIn("Answering P1\n", output.getvalue())
+                        self.assertLessEqual(requests.scans, 2)
 
     def test_trace_tail_finds_sparse_tasks_across_large_and_incomplete_rows(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -3,8 +3,12 @@ import json
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+from orchestra_core.cli import interact
 from orchestra_core.demo import Demo, GOAL, action, job, result
 from orchestra_core.engine import Runner
 from orchestra_core.protocol import validate_lead, validate_worker
@@ -20,6 +24,30 @@ class Recovery(unittest.TestCase):
 
     def drive(self, **options):
         return Runner(self.store).drive(self.run, **options)
+
+    def test_commands_from_an_old_prompt_do_not_replace_the_next_question_or_start_work(self):
+        first = self.drive()
+        for answer, command in (("not sure", "/after Teal Orange"), ("not sure", "/lead 125"),
+                                ("1", "/lead 125"), ("1", "/next 125")):
+            with self.subTest(answer=answer, command=command):
+                self.store.save(first)
+                current = self.drive(answer=("Q1", answer))
+                output = StringIO()
+                with patch("orchestra_core.cli.read_line", side_effect=[command, "/quit"]), redirect_stdout(output):
+                    interact(self.drive, self.store, first, None)
+                self.assertEqual(self.store.read(self.run), current)
+                self.assertIn("Another terminal", output.getvalue())
+
+    def test_old_next_command_cannot_retry_or_queue_after_another_driver_fails(self):
+        first = self.drive()
+        with patch.object(Runner, "_open_backend", side_effect=WorkflowError("Provider unavailable")):
+            with self.assertRaisesRegex(WorkflowError, "Provider unavailable"):
+                self.drive(answer=("Q1", "1"))
+        failed = self.store.read(self.run)
+        with (patch("orchestra_core.cli.read_line", side_effect=["/next 125", "/quit"]),
+              redirect_stdout(StringIO()), self.assertRaisesRegex(WorkflowError, "Another terminal")):
+            interact(self.drive, self.store, first, None)
+        self.assertEqual(self.store.read(self.run), failed)
 
     def test_wait_and_resume_never_dispatch_again(self):
         waiting = self.drive()

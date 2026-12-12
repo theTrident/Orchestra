@@ -6,8 +6,8 @@ from pathlib import Path
 from textwrap import shorten
 
 from .demo import GOAL, seating_goal
-from .engine import Runner
-from .store import Store, WorkflowError
+from .engine import Runner, prompt_key
+from .store import StaleDraft, Store, WorkflowError
 from .terminal import Terminal
 from .version import checkout_version
 from .watch import evidence_view, inspect_worker, inspection, question_lines, status_attention, task_logs, task_status
@@ -269,12 +269,17 @@ def interact(drive, store, state, terminal):
             continue
         if command in ("/next", "/lead", "/after"):
             try:
-                state = drive(command=text)
+                state = drive(command=text, expected_prompt=prompt_key(state))
             except WorkflowError as exc:
                 snapshot = store.read(state["id"])
                 if snapshot.get("error") or snapshot["phase"] in ("workers", "lead"):
                     raise
                 print(exc)
+                if isinstance(exc, StaleDraft):
+                    state = snapshot
+                    prompt = next_prompt(state, terminal)
+                    if terminal:
+                        terminal.draft = text
                 continue
             prompt = next_prompt(state, terminal)
             continue
@@ -290,9 +295,15 @@ def interact(drive, store, state, terminal):
                 state = drive(answer=(q["id"], text), remember=rule if command == "/remember" else None,
                               remember_project=rule if command == "/remember-project" else None)
             except WorkflowError as exc:
-                if not state.get("rework_hold") or store.read(state["id"])["phase"] != "waiting":
+                if not state.get("rework_hold"):
+                    raise
+                snapshot = store.read(state["id"])
+                if snapshot["phase"] != "waiting":
                     raise
                 print(exc)
+                if prompt_key(snapshot) != prompt_key(state):
+                    state = snapshot
+                    prompt = next_prompt(state, terminal)
                 continue
         else:
             if state["backend"] == "demo":
@@ -449,6 +460,10 @@ def main(argv=None):
                                   keep_command_logs=not demo and args.keep_command_logs)
         elif args.cmd in {"answer", "followup"}:
             run_id = args.run
+        if args.cmd in ("resume", "answer", "followup") and requested is not None:
+            if store.read(run_id).get("team_size") != requested:
+                raise WorkflowError("The requested worker count conflicts with the saved team size. "
+                                    "Omit --solo and --workers to use the saved team.")
         if terminal:
             terminal.session(store.read(run_id), prompted, show_task=args.cmd != "followup")
             reporter = terminal.report

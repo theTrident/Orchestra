@@ -135,6 +135,21 @@ class WorkerBackends(unittest.TestCase):
         state = json.loads(self.cli("status", "--json"))
         self.assertIn("another team member", state["error"])
 
+    def test_saved_team_size_is_checked_before_any_new_turn(self):
+        (self.root / "outage").touch()
+        self.start("agy")
+        saved = json.loads(self.cli("status", "--json"))
+        run = saved["id"]
+        calls = self.log.read_bytes()
+        for args in (("--solo", "resume", run, "--retry"), ("--workers", "1", "resume", run, "--retry"),
+                     ("--solo", "answer", run, "Q1", "Yes"), ("--solo", "followup", run, "Repeat")):
+            with self.subTest(args=args):
+                self.assertIn("saved team size", self.cli(*args, "--batch", success=False))
+                self.assertEqual(self.log.read_bytes(), calls)
+                self.assertEqual(json.loads(self.cli("status", "--json")), saved)
+        self.cli("--workers", "2", "resume", run, "--retry", "--batch")
+        self.assertEqual(json.loads(self.cli("status", "--json"))["phase"], "done")
+
     def test_rejects_explicit_codex_sandbox_before_starting_a_google_worker_team(self):
         message = self.cli("start", "--backend", "codex", "--worker", "reviewer=agy", "--sandbox", "read-only",
                            "--batch", "Review a manifest", success=False)

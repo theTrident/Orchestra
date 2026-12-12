@@ -281,6 +281,42 @@ class Evidence(unittest.TestCase):
                         state["tasks"][1]["revision"] = 1
                         self.assertIn("earlier revision of T2", review_issues(state)["T4"][0])
 
+    def test_live_dispatch_while_verifying_output_does_not_spend_the_first_repair(self):
+        run = self.store.create("Verify the order", self.workspace, "fixture")
+        adjusted = threading.Event()
+        jobs = [dict(job("build", "Write order"), resources=dict(read=[], write=["order.txt"]),
+                     acceptance=[criterion("Count", ["order.txt"])]),
+                dict(job("inspect", "Inspect count", "@build"), resources=dict(read=["order.txt"], write=[]),
+                     verify_outputs_of=["build"])]
+        case = self
+
+        class Model:
+            def turn(self, role, thread, ctx, notify):
+                if role == "lead":
+                    if "live_review" in ctx:
+                        return action("adjust", "Check delivery", [job("shipping", "Read schedule")])
+                    if not ctx["tasks"]:
+                        return action("delegate", "Build and inspect", jobs)
+                    if len(ctx["tasks"]) == 3:
+                        case.assertIn("T2", ctx["evidence_review"])
+                        return action("delegate", "Recheck units", [dict(job("inspect", "Check units"), recheck="T2")])
+                    return action("finish", "Order verified")
+                if ctx["task_id"] == "T2":
+                    state = case.store.read(run)
+                    case.assertIn("waiting for T2", review_issues(state)["T1"][0])
+                    runner.submit("Also check delivery times")
+                    case.assertTrue(adjusted.wait(5))
+                    return checked("Unexpected unit", "Count", "fail")
+                if ctx["task_id"] == "T4":
+                    return checked("Units verified", "Count")
+                return result("Prepared")
+
+        runner = Runner(self.store, lambda e: adjusted.set() if e["kind"] == "adjusted" else None, backend=Model())
+        state = runner.drive(run)
+        repairs = [e["affected"] for e in state["events"] if e.get("evidence_repair")]
+        self.assertEqual(repairs, [["T4"]])
+        self.assertEqual(state["result"], "Order verified")
+
     def test_live_writer_revision_and_paired_rechecks_use_final_deliveries(self):
         case = self
         adjusted = threading.Event()

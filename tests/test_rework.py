@@ -9,7 +9,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from orchestra_core.cli import main
+from orchestra_core.cli import interact, main
 from orchestra_core.demo import action, job as assignment, result
 from orchestra_core.engine import Runner
 from orchestra_core.rework import rework_reason
@@ -30,6 +30,19 @@ class Rework(unittest.TestCase):
 
     def reason(self, task, **kwargs):
         return rework_reason(self.state, {task["id"]: dict(task, status="ready")}, **kwargs)
+
+    def test_live_recheck_counts_once_even_with_repeated_constraint_changes(self):
+        self.dispatch(job("T1"))
+        self.dispatch(job("T2", supersedes="T1"), kind="adjusted", evidence_repair=True)
+        for _ in range(4):
+            self.state["events"].append(dict(kind="adjusted", affected=["T2"]))
+        self.assertIn("recheck T2", self.reason(job("T3", supersedes="T2")))
+        next_job = job("T3", "ship", "Prepare shipment")
+        self.assertIsNone(self.reason(next_job))
+        self.assertIn("unresolved", self.reason(next_job, outstanding=True))
+        for n in range(3, 6):
+            self.dispatch(job(f"T{n}", "pack", f"Pack box {n}"), kind="adjusted")
+        self.assertIn("5 worker batches", self.reason(job("T6", "ship", "Ship boxes")))
 
     def test_one_automatic_recheck_per_lineage_and_decision(self):
         self.dispatch(job("T1"))
@@ -168,6 +181,11 @@ class Rework(unittest.TestCase):
             self.assertEqual(held_again["questions"][-1]["id"], "Q2")
             self.assertEqual(held_again["rework_hold"]["proposal"]["jobs"][0]["recheck"], "T3")
             before = list(calls)
+            # A terminal still showing Q1 must show Q2 before accepting another decision.
+            with patch("orchestra_core.cli.read_line", side_effect=["1", "/quit"]), redirect_stdout(StringIO()) as out:
+                interact(drive, Store(root), queued, None)
+            self.assertIn("Q2", out.getvalue())
+            self.assertEqual(Store(root).read(run), held_again)
             with self.assertRaises(WorkflowError):
                 drive(answer=("Q1", "2"))
             self.assertEqual(Store(root).read(run), held_again)

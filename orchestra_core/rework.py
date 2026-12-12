@@ -26,21 +26,26 @@ def rework_reason(state, planned, outstanding=False):
     if not new:
         return None
     completed = {tid for tid, t in tasks.items() if t["status"] == "done" and t.get("assignment", 1) == assignment}
-    history = set()
-    last_round = None
-    rounds = 0
+    batches = []
     for event in reversed(state.get("events", [])):
         kind = event["kind"]
-        if kind in ("delegate", "decision"):
-            affected = event.get("affected", [])
-            ids = [tid for tid in affected if tid in completed]
-            history.update(ids)
-            if ids and len(ids) == len(affected):
-                rounds += 1
-                if last_round is None:
-                    last_round = (ids, event.get("evidence_repair", False))
         if kind == "followup" or (kind == "decision" and not event.get("rework_approved")):
             break
+        if kind in ("delegate", "decision", "adjusted") and event.get("affected"):
+            batches.append(event)
+
+    # A live adjustment can add a task and revise existing tasks in the same event.
+    # Count each task only in the batch that first dispatched it.
+    dispatched = set()
+    last_round = None
+    rounds = 0
+    for event in reversed(batches):
+        ids = [tid for tid in event["affected"] if tid not in dispatched]
+        dispatched.update(ids)
+        if ids and completed.issuperset(ids):
+            rounds += 1
+            last_round = (ids, event.get("evidence_repair", False))
+    history = completed & dispatched
     if not history:
         return None
 

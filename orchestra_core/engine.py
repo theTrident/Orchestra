@@ -8,7 +8,7 @@ from pathlib import Path
 from .antigravity import Antigravity
 from .backend import COMMAND_PREVIEW, Codex
 from .command_logs import recover_logs, save_output
-from .coordination import check_plan_dependencies, commit_jobs, delivery_input, find_task, plan_notices
+from .coordination import commit_jobs, delivery_input, find_task, peer_target, plan_notices, restore_recheck_inputs
 from .demo import Demo, seating_goal, seating_guests
 from .evidence import current_source, describe_issues, record_checks, replacements, review_issues, snapshot
 from .history import lead_history, recall
@@ -30,6 +30,11 @@ WORKER_RETRY_GUIDANCE = (
 
 class _DriverFailure(WorkflowError):
     """The driver must reopen the last saved snapshot before continuing."""
+
+
+def prompt_key(state):
+    question = state["questions"][-1]["id"] if state["phase"] == "waiting" else None
+    return len(state["goals"]), state["phase"], question
 
 
 def _dispatch_wait(worker, claims, busy, limit, workspace):
@@ -147,10 +152,12 @@ class Runner:
             return ""
 
     def drive(self, run_id, *, answer=None, remember=None, followup=None, expected_goal_count=None, retry=False,
-              command=None, interaction=None, remember_project=None):
+              command=None, expected_prompt=None, interaction=None, remember_project=None):
         with self.store.lock(run_id) as driver_lock:
             self.driver_failure = None
             self.state = state = self.store.read(run_id)
+            if expected_prompt is not None and expected_prompt != prompt_key(state):
+                raise StaleDraft("Another terminal advanced this run. Check the current prompt and try again.")
             if state.get("keep_command_logs"):
                 recover_logs(self.store.directory(run_id))
             if answer is not None:
@@ -179,6 +186,8 @@ class Runner:
                 state["error"] = None
                 state.pop("dispatch_waits", None)
                 self.event("retry", "Retrying unconfirmed turns and reusing completed deliveries")
+            if state["phase"] == "workers":
+                restore_recheck_inputs(state["tasks"])
             providers = dict.fromkeys([state["backend"], *state.get("worker_backends", {}).values()])
             try:
                 self.backends = {name: self._open_backend(name, driver_lock.fileno()) for name in providers}
@@ -339,7 +348,7 @@ class Runner:
                            operator_updates=[m["text"] for m in messages if not live or not m["reviewed"]])
             if state.get("worker_backends"):
                 context["worker_backends"] = state["worker_backends"]
-            context["evidence_review"] = review_issues(state)
+            context["evidence_review"] = review_issues(state, live=live)
             if live:
                 context["live_review"] = [dict(id=t["id"], worker=t["worker"], status=t["status"], inputs=list(t["inputs"]),
                                                 instruction=t["instruction"], constraints=list(t.get("constraints", [])),
@@ -647,18 +656,17 @@ class Runner:
                         return
                 if reply["outcome"] == "ask_peer":
                     target = reply["peer"].strip()
-                    target_task = find_task(state, "@" + target)
-                    if target == name or target_task is None:
+                    if target == name or target not in state["workers"]:
                         raise WorkflowError("Choose a distinct named teammate for a peer request")
                     try:
-                        check_plan_dependencies(state, {task["id"]: task}, peer_edge=(task["id"], target_task["id"]))
+                        target_id = peer_target(state, task, target)
                     except WorkflowError as exc:
                         reply = dict(outcome="needs_input", peer="", summary=f"{reply['summary']} ({target}). {exc}",
                                      evidence=reply["evidence"])
                     else:
                         requests = state.setdefault("peer_requests", [])
                         msg = dict(id=f"P{len(requests)+1}", requester=task["id"], source=name, worker=target,
-                                   target_task=target_task["id"], question=reply["summary"], evidence=reply["evidence"], status="ready")
+                                   target_task=target_id, question=reply["summary"], evidence=reply["evidence"], status="ready")
                         requests.append(msg)
                         task.update(status="waiting_peer", checkpoint=reply)
                         accept_turn("peer_ask", f"{name} -> {target}  {reply['summary']}", actor=name, task=task["id"],

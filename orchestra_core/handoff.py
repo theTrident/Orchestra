@@ -2,6 +2,7 @@
 from collections import defaultdict
 from textwrap import indent
 
+from .evidence import replacements
 from .history import conclusions
 from .share import portable_text
 from .watch import plain, task_status
@@ -62,11 +63,9 @@ def handoff_report(state):
         elif event["kind"] == "permission":
             notices[assignment].append(event["text"])
     tasks = defaultdict(list)
-    replacements = {}
+    newer = replacements(state.get("tasks", []))
     for task in state.get("tasks", []):
         tasks[task.get("assignment", 1)].append(task)
-        if task.get("supersedes"):
-            replacements[task["supersedes"]] = task["id"]
     exchanges = defaultdict(list)
     for exchange in state.get("peer_requests", []):
         exchanges[exchange["requester"]].append(exchange)
@@ -85,9 +84,9 @@ def handoff_report(state):
             result = task.get("result")
             status = task_status(state, task)
             rows.extend((f"### {tid} · {task['worker']} · {status}", ""))
-            if tid in replacements:
-                rows.extend((f"Superseded by {replacements[tid]}", ""))
-            if task.get("supersedes"):
+            if tid in newer:
+                rows.extend((f"Superseded by {newer[tid]}", ""))
+            if task.get("supersedes") and task["status"] != "cancelled":
                 rows.extend((f"Replaces {task['supersedes']}", ""))
             if task.get("revision"):
                 rows.extend((f"Plan revision {task['revision']}", ""))

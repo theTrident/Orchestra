@@ -18,7 +18,7 @@ def check_plan_dependencies(state, planned, *, peer_edge=None):
     tasks.update(planned)
     if peer_edge is None:
         check_dependencies({tid: t.get("inputs", []) for tid, t in tasks.items()})
-    rechecks = [t for t in tasks.values() if t.get("supersedes") and t["status"] != "done"]
+    rechecks = [t for t in tasks.values() if t.get("supersedes") and t["status"] not in ("done", "cancelled")]
     if not rechecks:
         return
     # A previous version is context for its replacement. Ordinary inputs and
@@ -120,7 +120,7 @@ def plan_jobs(state, jobs, live=False):
     updated_sources = replacements(t for t in planned.values() if t["id"] not in by_id)
     if updated_sources:
         for item in {**by_id, **planned}.values():
-            if item["status"] == "done":
+            if item["status"] in ("done", "cancelled"):
                 continue
             inputs = list(dict.fromkeys(ref if ref == item.get("supersedes") else updated_sources.get(ref, ref)
                                         for ref in item["inputs"]))
@@ -132,6 +132,29 @@ def plan_jobs(state, jobs, live=False):
 
     check_plan_dependencies(state, planned)
     return {tid: task for tid, task in planned.items() if task != by_id.get(tid)}
+
+
+def restore_recheck_inputs(tasks):
+    """Older drivers could leave a pending recheck waiting for a cancelled replacement."""
+    cancelled = {t["id"]: t["supersedes"] for t in tasks if t["status"] == "cancelled" and t.get("supersedes")}
+    if not cancelled:
+        return
+    newer = replacements(tasks)
+    for task in tasks:
+        if task["status"] != "ready" or not task.get("supersedes"):
+            continue
+        if any(ref in cancelled for ref in task["inputs"]):
+            sources = (current_source(cancelled[ref], newer) if ref in cancelled else ref for ref in task["inputs"])
+            task["inputs"] = list(dict.fromkeys(sources))
+
+
+def peer_target(state, task, worker):
+    """Use the peer's latest non-cancelled task, including work from earlier assignments."""
+    for target in reversed(state["tasks"]):
+        if target["worker"] == worker and target["status"] != "cancelled":
+            check_plan_dependencies(state, {task["id"]: task}, peer_edge=(task["id"], target["id"]))
+            return target["id"]
+    raise WorkflowError(f"{worker} has no active or completed task for a peer reply.")
 
 
 def delivery_input(state, task, worker):
