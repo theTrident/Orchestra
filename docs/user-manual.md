@@ -203,6 +203,10 @@ For concurrent jobs, ask the lead to declare read and write access to each relev
 
 A run can contain several assignments. `T1` identifies a worker task and its delivery, `Q1` an operator decision, and `A1` an assignment conclusion. These IDs belong to one run.
 
+On each lead turn, Orchestra includes up to 32 KiB of previews from previous assignments. It adds the most recent assignment first. If the next group of goal, conclusion, and delivery previews does not fit, Orchestra stops there. This limit leaves the current assignment, operator decisions, and explicitly requested records intact.
+
+To check an older result, ask the lead to recall its original assignment ID, such as `A1`. The lead can then request a complete delivery by its task ID. If an older run lacks a saved conclusion, the lead can still find the deliveries. The saved history keeps its original IDs.
+
 ```bash
 orchestra status RUN_ID --json
 orchestra evidence T1 A1 Q1 --run RUN_ID

@@ -61,6 +61,15 @@ class PolicyScope(unittest.TestCase):
                 Runner(self.store, backend=self.agent).drive(run, answer=(qid, "Teal"), **options)
             self.assertEqual(self.store.read(run), original)
 
+    def test_preference_lookup_outside_the_driver_refreshes_a_stale_snapshot(self):
+        run = self.begin("codex")
+        waiting = self.store.read(run)
+        self.assertEqual(self.store.preferences(waiting), [])
+        external = Store(self.store.root)
+        Runner(external, backend=self.agent).drive(run, answer=("Q1", "Capacity"), remember="Favor capacity")
+        self.assertEqual(self.agent.preferences, ["Favor capacity"])
+        self.assertEqual(self.store.preferences(waiting), ["Favor capacity"])
+
     def test_named_workers_receive_their_provider_and_project_preferences(self):
         for backend, options in (("codex", {"remember": "Use local tools"}),
                                  ("agy", {"remember": "Check the catalog"}),
@@ -106,7 +115,9 @@ class PolicyScope(unittest.TestCase):
 
         with patch.object(self.store, "read", wraps=self.store.read) as reads:
             state = Runner(self.store, backend=Readers()).drive(active)
-            self.assertEqual([call.args for call in reads.call_args_list].count((unchanged,)), 1)
+            snapshots = [call.args for call in reads.call_args_list]
+            self.assertEqual(snapshots.count((active,)), 1)
+            self.assertEqual(snapshots.count((unchanged,)), 1)
         self.assertEqual(observed, [("lead", []), ("first", []), ("second", ["Keep raw data"]),
                                     ("lead", ["Keep raw data"])])
         collision = self.store.root / decision

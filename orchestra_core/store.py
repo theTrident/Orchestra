@@ -153,15 +153,23 @@ class Store:
             raise WorkflowError(f"Cannot read run {run_id}: {exc}") from exc
         return state
 
-    def runs(self, on_error=None):
+    def runs(self, on_error=None, *, summaries=False):
+        """For listings, release each run's history before reading the next snapshot."""
         records = []
         for root in self._run_roots:
             for path in root.glob("*/state.json"):
                 try:
-                    records.append(self.read(path.parent.name))
+                    state = self.read(path.parent.name)
                 except WorkflowError as exc:
                     if on_error:
                         on_error(exc)
+                    continue
+                if summaries:
+                    state = dict(id=state["id"], created=state["created"], updated=state.get("updated"),
+                                 backend=state["backend"], workspace=state["workspace"], phase=state["phase"],
+                                 goals=state["goals"][-1:], error=bool(state.get("error")),
+                                 acceptance_status=state.get("acceptance_status"))
+                records.append(state)
         return sorted(records, key=lambda s: (s["created"], s["id"]), reverse=True)
 
     @contextmanager
@@ -207,7 +215,7 @@ class Store:
                 return True
             return False
 
-    def preferences(self, state, provider=None):
+    def preferences(self, state, provider=None, *, driver_locked=False):
         # Discover legacy snapshots and other drivers' changes on every turn. Only parse changed files.
         provider = provider or state["backend"]
         directories = {}
@@ -227,7 +235,8 @@ class Store:
                 version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
                 entry = self._preference_cache.get(path)
                 if entry is None or entry[0] != version:
-                    run = self.read(run_id)
+                    # Only the driver holding this run's lock has its current snapshot.
+                    run = state if driver_locked and run_id == state["id"] else self.read(run_id)
                     saved = [(q["remember"], q.get("remember_scope")) for q in run["questions"] if q.get("remember")]
                     entry = (version, run["workspace"], run["backend"], run["created"], saved)
             except (OSError, WorkflowError):

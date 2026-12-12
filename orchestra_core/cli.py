@@ -165,9 +165,13 @@ def last_update(state):
     return state.get("updated") or state["created"]
 
 
+def run_summaries(store):
+    return store.runs(summaries=True, on_error=lambda exc: print(exc, file=sys.stderr))
+
+
 def workspace_runs(store, include_history, provider=None):
     here = str(Path.cwd())
-    runs = [s for s in store.runs(on_error=lambda exc: print(exc, file=sys.stderr))
+    runs = [s for s in run_summaries(store)
             if s["workspace"] == here and (provider is None or s["backend"] == provider)]
     runs.sort(key=lambda s: (s["phase"] != "done", last_update(s)), reverse=True)
     if include_history:
@@ -412,7 +416,7 @@ def main(argv=None):
             os.execv(sys.executable, command)
         store = Store()
         if args.cmd == "list":
-            runs = store.runs(on_error=lambda exc: print(str(exc), file=sys.stderr))
+            runs = run_summaries(store)
             if terminal:
                 terminal.teams("Saved teams", runs, progress)
             else:

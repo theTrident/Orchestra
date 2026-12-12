@@ -300,7 +300,8 @@ class Runner:
         state = self.state
         return dict(goals=list(state["goals"]), workspace=state["workspace"], sandbox=state["sandbox"],
                     decisions=[dict(id=q["id"], question=q["text"], options=q.get("options", []), answer=q["answer"]) for q in state["questions"]
-                               if q.get("answer") and q.get("kind") != "rework"], preferences=self.store.preferences(state, provider))
+                               if q.get("answer") and q.get("kind") != "rework"],
+                    preferences=self.store.preferences(state, provider, driver_locked=True))
 
     def _notify(self, owner, actor, provider, task_id, kind, value):
         with self.guard:
@@ -373,10 +374,12 @@ class Runner:
                             if not set(refs).difference(recalled):
                                 raise WorkflowError("The requested records have already been returned in this planning turn.")
                             context["recalled"] = recall(state, refs)
-                            assignments = {int(ref[1:]) for ref in refs if ref.startswith("A")}
+                            assignments = {int(ref[1:]): context["recalled"][ref] for ref in refs if ref.startswith("A")}
                             sources = {ref for ref in refs if ref.startswith("T")}
                             for task in state["tasks"]:
-                                if task.get("assignment", 1) in assignments and task["status"] == "done":
+                                assignment = assignments.get(task.get("assignment", 1))
+                                if assignment is not None and task["status"] == "done":
+                                    assignment.setdefault("deliveries", {})[task["id"]] = task["worker"]
                                     sources.add(task["id"])
                             context["recalled_evidence_review"] = review_issues(state, sorted(sources))
                             recalled.update(refs)
@@ -479,6 +482,7 @@ class Runner:
                             turns.clear()
                             granted_task = None
                     cursor = len(state["events"])
+                    active = len(futures)
                     busy = dict(futures.values())
                     by_id = {t["id"]: t for t in state["tasks"]}
                     done = {tid for tid, task in by_id.items() if task["status"] == "done"}
@@ -516,7 +520,10 @@ class Runner:
                             state["dispatch_waits"] = waits
                         else:
                             del state["dispatch_waits"]
-                        self._save()
+                        # A newly scheduled turn publishes the waits with its start
+                        # event under this same lock, before it calls the backend.
+                        if len(futures) == active:
+                            self._save()
                     if not futures:
                         if errors:
                             raise WorkflowError(" / ".join(errors))

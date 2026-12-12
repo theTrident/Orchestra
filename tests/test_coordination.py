@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from orchestra_core.coordination import commit_jobs, delivery_input
 from orchestra_core.demo import action, job, result
@@ -73,6 +74,24 @@ class Coordination(unittest.TestCase):
         s = Runner(self.store, backend=Model(jobs, work)).drive(self.run_id)
         self.assertEqual(s["tasks"][0]["inputs"], ["T2"])
         self.assertEqual([e["task"] for e in s["events"] if e["kind"] == "delivered"], ["T2", "T1"])
+
+    def test_dispatch_waits_are_saved_with_the_turn_that_starts(self):
+        jobs = [job("writer", "Prepare the report"), job("review", "Check the report", "@writer")]
+        starts = []
+
+        def report(event):
+            if event["kind"] == "work":
+                saved = self.store.read(self.run_id)
+                self.assertEqual(saved["events"][-1], event)
+                starts.append((event["task"], saved.get("dispatch_waits", {})))
+
+        runner = Runner(self.store, report, Model(jobs, lambda ctx: result("Verified")))
+        with patch.object(self.store, "save", wraps=self.store.save) as saves:
+            state = runner.drive(self.run_id)
+        self.assertEqual(saves.call_count, len(state["events"]))
+        self.assertEqual([tid for tid, waits in starts], ["T1", "T2"])
+        self.assertEqual(starts[0][1]["T2"]["reason"], "waiting for T1")
+        self.assertEqual(starts[1][1], {})
 
     def test_live_note_supersedes_inflight_plan_and_fixed_size_can_exceed_default(self):
         count = 5

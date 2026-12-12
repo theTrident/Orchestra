@@ -258,7 +258,8 @@ class Recovery(unittest.TestCase):
             def turn(self, role, thread, ctx, notify):
                 assert thread == done["lead"]["thread"]
                 assert ctx["goals"][-1] == "Explain the difference from the previous round"
-                assert ctx["previous_results"] == [{"goal": GOAL, "result": done["result"]}]
+                assert ctx["goals"][0] == GOAL
+                assert ctx["previous_results"] == [{"id": "A1", "result": done["result"]}]
                 assert set(ctx["workers"]) == set(done["workers"])
                 assert len(ctx["tasks"]) == 4
                 assert ctx["decisions"][-1]["answer"] == "capacity"

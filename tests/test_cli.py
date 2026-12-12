@@ -113,6 +113,25 @@ class Terminal(unittest.TestCase):
         self.assertEqual(json.loads(self.call("status", "--json", cwd=other))["phase"], "done")
         self.assertEqual(json.loads(self.call("status", "--json")), original)
 
+    def test_run_listings_keep_only_the_latest_goal_and_leave_saved_history_intact(self):
+        from orchestra_core.store import Store
+
+        store = Store(self.env["ORCHESTRA_HOME"])
+        run = store.create("Earlier assignment", self.tmp.name, "demo")
+        state = store.read(run)
+        state["goals"].append("Review receipts")
+        state.update(phase="done", acceptance_status="incomplete", result="Missing receipts")
+        state["events"].append(dict(kind="finish", text=state["result"]))
+        store.save(state)
+
+        row, = store.runs(summaries=True)
+        self.assertEqual(row["goals"], ["Review receipts"])
+        for field in ("events", "tasks", "questions", "workers", "result"):
+            self.assertNotIn(field, row)
+        self.assertEqual(self.call("list"), f"{run}  Closed with outstanding checks  demo  Review receipts\n")
+        self.assertEqual(store.runs(), [state])
+        self.assertEqual(json.loads(self.call("status", "--json")), state)
+
     def test_multiple_runs_can_be_chosen_by_number_without_guessing(self):
         def demo():
             return re.search(r"Run ID  ([0-9a-f]+)", self.call("demo", "--batch"))[1]
